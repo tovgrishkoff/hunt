@@ -406,6 +406,35 @@ _HARD_BAN_REGEXES = [
     ),
 ]
 
+# Самопромо исполнителя («ищу 2-3 проекта», «ищу работу», «пополнить портфолио»):
+# это предложение своих услуг, а не спрос клиента, даже если есть «ищу» и слово ниши.
+_PERFORMER_SELF_PROMO_RES = [
+    re.compile(
+        r"\bищ(?:у|ем|ет)\s+(?:\d+(?:\s*[-–]\s*\d+)?\s+)?"
+        r"(?:(?:новых|новые|интересных|интересные|удал[её]нн\w*|постоянн\w*|любые|любую)\s+)?"
+        r"(?:клиент(?:а|ов|ы)?|заказ(?:а|ов|ы)?|работу|работы|подработк\w*)\b"
+    ),
+    re.compile(r"\bищ(?:у|ем|ет)\s+(?:\d+(?:\s*[-–]\s*\d+)?\s+)?(?:(?:новых|интересных)\s+)?проект(?:а|ов|ы)\b"),
+    re.compile(r"#ищу(?:проекты?|работу|клиентов|заказы?|подработку)\b"),
+    re.compile(r"\bв\s+поиске\s+(?:новых\s+|интересных\s+)?(?:проект(?:ов|ы)?|клиентов|заказов|работы)\b"),
+    re.compile(r"\bоткрыт[аоы]?\s+для\s+(?:новых\s+|интересных\s+)?(?:проект(?:ов|ы)?|клиентов|заказов)\b"),
+    re.compile(
+        r"\b(?:беру|берёт|возьму|возьмусь\s+за|готов[аоы]?\s+взять)\s+"
+        r"(?:новые\s+|новый\s+|пару\s+|несколько\s+|\d+(?:-\d+)?\s+)?"
+        r"(?:проект(?:ы|ов)?|заказ(?:ы|ов|а)?|клиентов)\b"
+    ),
+    re.compile(r"\b(?:пополн\w*|наполн\w*)\s+(?:своё\s+|свое\s+|моё\s+|мое\s+)?портфолио\b"),
+    re.compile(r"\b(?:беру|берёт|возьму|возьмусь)\b[^.!?\n]{0,40}\bза\s+отзыв\w*"),
+]
+
+
+def _match_performer_self_promo(text_lower: str) -> Optional[str]:
+    for rx in _PERFORMER_SELF_PROMO_RES:
+        if rx.search(text_lower):
+            return rx.pattern
+    return None
+
+
 REAL_ESTATE_NICHES = {
     "Продажа недвижимости",
     "Недвижимость (Спрос)",
@@ -2181,6 +2210,11 @@ class MessageMonitor:
         hard_ban_reason = self._is_hard_banned(message_text)
         if hard_ban_reason:
             logger.warning(f"❌ Жёсткая блокировка: {hard_ban_reason}")
+            return True
+
+        self_promo_hit = _match_performer_self_promo(text_lower)
+        if self_promo_hit:
+            logger.info(f"❌ Самопромо исполнителя (не спрос): {self_promo_hit}")
             return True
 
         bait_hit = self._match_job_bait_spam(text_lower)
