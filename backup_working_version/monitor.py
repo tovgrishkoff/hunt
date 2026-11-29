@@ -583,6 +583,19 @@ _STRONG_HOUSING_RE = re.compile(
     r".{0,40}\bдом(?:а|у|ом|е|ов)?\b(?!\s+стоя)"
     r")"
 )
+# «для занятий дома», «для себя дома» — «дома» место использования, не жильё
+_HOME_PURPOSE_RE = re.compile(r"(?i)\bдля\s+(?:[а-яё]+\s+){0,2}дома\b")
+# Реальный жилой/арендный объект; голое «дома» сюда не входит
+_HOUSING_OBJECT_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:квартир|вилл|апартамент|жиль[её]|недвижимост|студи|комнат|спальн|"
+    r"участ(?:ок|ка|ке|ку|ком|ки|ков|ках)|земл|bedroom|rental|снять|сниму|снимаю|"
+    r"снимаем|аренд|сдам|сдаю|сдаём|сдаем|сдаётся|сдается|посуточно|"
+    r"for\s+rent|to\s+rent)\w*|"
+    r"\b(?:продам|продаю|продаем|продается|продаётся|куплю|купить|покупаю|покупаем|"
+    r"сниму|снять|сдам|сдаю)\s+(?:[а-яё]+\s+)?дом(?:а|у|ом|е|ов)?\b"
+    r")"
+)
 # Барахолка / мелочь в лирах — не недвижимость
 _FLEA_MARKET_RE = re.compile(
     r"(?i)("
@@ -1562,6 +1575,12 @@ class MessageMonitor:
         ):
             return set(n for n in niches if n not in REAL_ESTATE_NICHES)
 
+        # «куплю гантели … для занятий дома» — не продажа недвижимости
+        if _HOME_PURPOSE_RE.search(text_lower) and not _HOUSING_OBJECT_RE.search(
+            text_lower
+        ):
+            return set(n for n in niches if n not in REAL_ESTATE_NICHES)
+
         # Убираем недвижимость при явном НЕ-недвижимость контексте, либо при транспорте БЕЗ признаков жилья.
         # Важно: сообщения про жильё могут упоминать "прокат байков" как удобство — это не повод убирать недвижимость.
         if has_negative or has_size_without_land or (has_transport_context and not has_housing_context):
@@ -1766,6 +1785,14 @@ class MessageMonitor:
         ):
             niches = set(n for n in niches if n not in REAL_ESTATE_NICHES)
             logger.info("🔍 Цветы «дома стояли»: убираем ниши недвижимости")
+
+        if (
+            (niches & REAL_ESTATE_NICHES)
+            and _HOME_PURPOSE_RE.search(text_lower)
+            and not _HOUSING_OBJECT_RE.search(text_lower)
+        ):
+            niches = set(n for n in niches if n not in REAL_ESTATE_NICHES)
+            logger.info("🔍 «для … дома» без жилья: убираем ниши недвижимости")
 
         # «Скамеры» ≠ камера; FX + ложный Фотограф
         if "Фотограф" in niches and re.search(r"скамер|scammer", text_lower):
