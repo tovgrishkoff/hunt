@@ -66,6 +66,30 @@ async def _stored_listened(session: AsyncSession) -> int:
     return int((await session.execute(stmt)).scalar_one())
 
 
+async def _db_chat_counts(session: AsyncSession) -> dict[str, int]:
+    present = ListenerChat.is_present.is_(True)
+    stmt = select(
+        func.count().filter(
+            and_(
+                present,
+                ListenerChat.in_partition.is_(True),
+                ListenerChat.listener_name.is_not(None),
+                ListenerChat.is_muted.is_(False),
+            )
+        ),
+        func.count().filter(and_(present, ListenerChat.is_muted.is_(True))),
+        func.count().filter(and_(present, ListenerChat.in_known_chats.is_(True))),
+        func.count().filter(present),
+    )
+    listened, muted, known, total = (await session.execute(stmt)).one()
+    return {
+        "chats_listened": listened,
+        "chats_muted": muted,
+        "chats_known": known,
+        "chats_total": total,
+    }
+
+
 async def _upsert_chats(session: AsyncSession, snapshot: Snapshot, now: datetime) -> None:
     await session.execute(update(ListenerChat).values(is_present=False))
     rows = [{**asdict(c), "is_present": True, "updated_at": now} for c in snapshot.chats]
@@ -187,16 +211,25 @@ async def run_sync(settings: Settings, dry_run: bool, force: bool) -> int:
         try:
             async with sessions.begin() as session:
                 stored = await _stored_listened(session)
-                floor = stored * settings.min_keep_ratio
-                if not force and stored and snapshot.chats_listened < floor:
-                    raise SnapshotGuardError(
-                        f"listened chats dropped {stored} -> {snapshot.chats_listened}"
-                    )
                 now = datetime.now(timezone.utc)
-                await _upsert_chats(session, snapshot, now)
+                if settings.sync_chats:
+                    floor = stored * settings.min_keep_ratio
+                    if not force and stored and snapshot.chats_listened < floor:
+                        raise SnapshotGuardError(
+                            f"listened chats dropped {stored} -> {snapshot.chats_listened}"
+                        )
+                    await _upsert_chats(session, snapshot, now)
                 await _upsert_accounts(session, snapshot, now)
-                session.add(_run_row(snapshot, started_at, "ok"))
-            logger.info("action=sync status=ok previous_listened={}", stored)
+                run = _run_row(snapshot, started_at, "ok")
+                if not settings.sync_chats:
+                    for key, value in (await _db_chat_counts(session)).items():
+                        setattr(run, key, value)
+                session.add(run)
+            logger.info(
+                "action=sync status=ok mode={} previous_listened={}",
+                "chats+accounts" if settings.sync_chats else "accounts-only",
+                stored,
+            )
             return 0
         except Exception as exc:
             logger.exception("action=sync status=error")

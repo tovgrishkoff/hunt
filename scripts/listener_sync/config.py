@@ -24,6 +24,7 @@ class Settings:
         known_chats_path: Chats the monitor loads on startup.
         min_keep_ratio: Guard against applying a truncated snapshot.
         log_path: Rotating log file for the sync job.
+        sync_chats: Off once the monitor writes chats to Postgres itself.
     """
 
     database_url: str
@@ -32,6 +33,7 @@ class Settings:
     known_chats_path: Path
     min_keep_ratio: float
     log_path: Path
+    sync_chats: bool
 
 
 def get_settings() -> Settings:
@@ -73,4 +75,6 @@ def get_settings() -> Settings:
                 "LISTENER_SYNC_LOG_PATH", str(PACKAGE_DIR / "logs" / "listener_sync.log")
             )
         ),
+        sync_chats=os.getenv("LISTENER_SYNC_CHATS", "1").strip().lower()
+        in ("1", "true", "yes", "on"),
     )
