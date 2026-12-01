@@ -1,0 +1,110 @@
+--- a/patterns.py
++++ b/patterns.py
+@@ -392,16 +392,18 @@
+         r"\b(want\s+to\s+rent|need\s+to\s+rent)\b.{0,60}(villa|apartment|house|studio|room)\b",
+     ],
+     "Маникюр": [
+-        r"\bманикюр\b",
+-        r"\bпедикюр\b",
++        # Основы слов: маникюрша, маникюрщица, маникюру, педикюра...
++        r"\bманикюр\w*",
++        r"\bпедикюр\w*",
+         r"\bнаращивание\s+ногтей\b",
+         r"\bдизайн\s+ногтей\b",
+-        r"\bгель-лак\b",
+-        r"\bшеллак\b",
+-        r"\bмастер\s+маникюра\b",
++        r"\bгель[- ]?лак\w*",
++        r"\bшеллак\w*",
++        r"\bмастер\w*\s+(?:по\s+)?(?:маникюр|ногт)\w*",
+         r"\bсалон\s+маникюра\b",
+         r"(мастер|запись|коррекция|покрытие).{0,30}ногт",
+         r"ногт.{0,30}(мастер|маникюр|гель|шеллак|покрытие|наращиван)",
++        r"(мастер\w*|где|кто|подскаж\w*|ищ\w*|нужн\w*).{0,30}\bногт\w*",
+     ],
+     "Волосы": [
+         r"\bпарикмахер\b",
+@@ -441,6 +443,13 @@
+         # Более строгий паттерн для "ресницы" - только если есть контекст услуг
+         r"(мастер|наращивани|дизайн|объем|коррекци|услуг).{0,30}ресниц",
+         r"ресниц.{0,30}(мастер|наращивани|дизайн|объем|коррекци|услуг)",
++        # Уменьшительные формы: реснички, ресничкам, ресничного мастера
++        r"\bреснич\w*\s+(?:мастер|наращива|ламинир|делает|сделать|где|кто)\w*",
++        r"(?:мастер\w*|наращива\w*|ламинир\w*|ищ\w*|нужн\w*|подскаж\w*|где|кто|запис\w*)\b.{0,40}\bреснич\w*",
++        r"\bреснич\w*\b.{0,40}\b(?:мастер\w*|наращива\w*|ламинир\w*|делает|сделать|где|ищ\w*|нужн\w*|подскаж\w*|запис\w*)",
++        r"(?:мастер\w*|наращива\w*|ламинир\w*|ищ\w*|нужн\w*|подскаж\w*|где|кто|запис\w*)\b.{0,40}\bресниц\w*",
++        r"\bламинир\w*\s+ресниц\w*",
++        r"\blash\s*(?:мастер\w*|master|artist|extension\w*|lift\w*)",
+     ],
+     "Брови": [
+         r"\bкоррекция\s+бровей\b",
+--- a/backup_working_version/ai_sniper.py
++++ b/backup_working_version/ai_sniper.py
+@@ -136,8 +136,8 @@
+             # Лексические якоря: без них borderline semantic score не принимаем
+             self.niche_lexicon = {
+                 "Макияж": r"(?i)макияж|визаж|визажист|makeup|мейкап",
+-                "Маникюр": r"(?i)маникюр|педикюр|ногт|гель[- ]?лак|шеллак",
+-                "Реснички": r"(?i)ресниц|lash",
++                "Маникюр": r"(?i)маникюр\w*|педикюр\w*|ногт\w*|гель[- ]?лак\w*|шеллак\w*",
++                "Реснички": r"(?i)реснич\w*|ресниц\w*|lash\w*",
+                 "Брови": r"(?i)бров",
+                 "Космеология": r"(?i)косметолог|чистка\s+лица|пилинг|ботокс|филлер",
+                 "Волосы": r"(?i)парикмахер|стрижк|окрашиван|волос",
+--- a/backup_working_version/monitor.py
++++ b/backup_working_version/monitor.py
+@@ -485,8 +485,13 @@
+ NICHE_ALIASES: Dict[str, Set[str]] = {
+     "Сдача недвижимости": {"Сдача недвижимости", "Недвижимость (Предложение)"},
+     "Недвижимость (Предложение)": {"Сдача недвижимости", "Недвижимость (Предложение)"},
++    # Подписки в боте сохранялись как «Космеология»; монитор ищет «Косметология».
++    "Косметология": {"Косметология", "Космеология"},
++    "Космеология": {"Косметология", "Космеология"},
+ }
+ 
++BEAUTY_AI_ROUTE_NICHES = ("Маникюр", "Реснички")
++
+ REAL_ESTATE_NEGATIVE_KEYWORDS = {
+     "топпер",
+     "матрас",
+@@ -1246,7 +1251,7 @@
+         )
+         has_intent = any(
+             re.search(kw, text_for_intent, re.IGNORECASE) for kw in intent_keywords
+-        )
++        ) or self._beauty_niche_hit(text_for_intent)
+         if not has_intent:
+             return {
+                 "message_type": "ОБЩЕНИЕ",
+@@ -1909,6 +1914,16 @@
+             expanded.update(NICHE_ALIASES.get(niche, set()))
+         return expanded
+ 
++    def _beauty_niche_hit(self, text: str) -> bool:
++        """Маникюр/реснички по регуляркам: пропускаем гейт намерения и идём в AI."""
++        for niche in BEAUTY_AI_ROUTE_NICHES:
++            if any(
++                re.search(kw, text, re.IGNORECASE)
++                for kw in self.patterns.get(niche, [])
++            ):
++                return True
++        return False
++
+     def _resolve_realty_demand_vs_sale(
+         self, message_text: str, niches: Set[str]
+     ) -> Set[str]:
+@@ -2845,7 +2860,13 @@
+ 
+         if not all_subscribers:
+             logger.info("❌ Подписчики не найдены, сообщение не будет разослано")
+-            self._emit_lead_event(lead_event, "no_subscribers")
++            outcome = "no_subscribers_niche"
++            if chat_country:
++                for niche in lookup_niches:
++                    if await self.db.get_subscribers_for_niche(niche, country=None):
++                        outcome = "no_subscribers_country"
++                        break
++            self._emit_lead_event(lead_event, outcome)
+             return
+ 
+         logger.info(f"👥 Всего найдено {len(all_subscribers)} уникальных подписчиков: {all_subscribers}")
