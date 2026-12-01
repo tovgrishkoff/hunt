@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy import BigInteger, Boolean, DateTime, Integer, MetaData, Text, func
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from scripts.listener_sync.config import SCHEMA
@@ -65,6 +66,44 @@ class ListenerAccount(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+
+
+class ListenerMembership(Base):
+    """Which listener account is a member of which chat (refreshed on monitor start)."""
+
+    __tablename__ = "listener_memberships"
+
+    listener_name: Mapped[str] = mapped_column(Text, primary_key=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    is_muted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class LeadEvent(Base):
+    """A classified lead and what happened to it, written by the monitor."""
+
+    __tablename__ = "lead_events"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
+    )
+    message_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    latency_ms: Mapped[int | None] = mapped_column(Integer)
+    chat_id: Mapped[int | None] = mapped_column(BigInteger, index=True)
+    chat_title: Mapped[str | None] = mapped_column(Text)
+    listener_name: Mapped[str | None] = mapped_column(Text, index=True)
+    niches: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
+    country: Mapped[str | None] = mapped_column(Text)
+    message_type: Mapped[str | None] = mapped_column(Text)
+    confidence: Mapped[int | None] = mapped_column(Integer)
+    subscribers_matched: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    delivered: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    outcome: Mapped[str] = mapped_column(Text, nullable=False)
+    message_hash: Mapped[str | None] = mapped_column(Text)
+    sender_id: Mapped[int | None] = mapped_column(BigInteger)
 
 
 class ListenerSyncRun(Base):

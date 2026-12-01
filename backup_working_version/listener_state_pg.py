@@ -128,16 +128,33 @@ class ListenerStatePG:
         )
 
     async def save_partition(
-        self, owners: dict[str, str], listener_chats: dict[str, set[str]]
+        self,
+        owners: dict[str, str],
+        listener_chats: dict[str, set[str]],
+        memberships: dict[str, set[str]] | None = None,
+        muted_memberships: dict[str, set[str]] | None = None,
     ) -> None:
-        """Replace chat ownership and listener load with the fresh partition.
+        """Replace chat ownership, listener load and memberships.
 
         Args:
             owners: chat_id -> listener label (``__muted__`` for muted chats).
             listener_chats: listener label -> exclusive chat ids.
+            memberships: listener label -> every feedable chat it is in.
+            muted_memberships: listener label -> muted chats it is in.
         """
         if self._pool is None:
             return
+        member_rows = [
+            (label, int(cid), False)
+            for label, chats in (memberships or {}).items()
+            for cid in chats
+            if str(cid).isdigit()
+        ] + [
+            (label, int(cid), True)
+            for label, chats in (muted_memberships or {}).items()
+            for cid in chats
+            if str(cid).isdigit()
+        ]
         chat_rows = [
             (int(cid), label, label == MUTED_LABEL)
             for cid, label in owners.items()
@@ -179,10 +196,20 @@ class ListenerStatePG:
                         f"is_present = true, updated_at = now()",
                         account_rows,
                     )
+                    if memberships is not None:
+                        await conn.execute(f"DELETE FROM {SCHEMA}.listener_memberships")
+                        await conn.executemany(
+                            f"INSERT INTO {SCHEMA}.listener_memberships "
+                            f"(listener_name, chat_id, is_muted) VALUES ($1, $2, $3) "
+                            f"ON CONFLICT (listener_name, chat_id) DO UPDATE SET "
+                            f"is_muted = EXCLUDED.is_muted, updated_at = now()",
+                            member_rows,
+                        )
             logger.info(
-                "[ListenerStatePG] partition saved: chats=%s listeners=%s",
+                "[ListenerStatePG] partition saved: chats=%s listeners=%s memberships=%s",
                 len(chat_rows),
                 len(account_rows),
+                len(member_rows),
             )
         except Exception as e:
             logger.error("[ListenerStatePG] save partition failed: %s", e)
@@ -201,6 +228,54 @@ class ListenerStatePG:
         if self._pool is None or not str(chat_id).isdigit():
             return
         self._spawn(self._upsert_owner(int(chat_id), label))
+
+    def record_lead_event(self, event: dict[str, Any]) -> None:
+        """Persist a classified lead and its outcome in the background.
+
+        Args:
+            event: Fields from ``MessageMonitor`` (chat, listener, niches, outcome...).
+        """
+        if self._pool is None:
+            return
+        message_at = _parse_dt(event.get("message_at"))
+        latency_ms = None
+        if message_at is not None and message_at.tzinfo is not None:
+            latency_ms = int(
+                (datetime.now(message_at.tzinfo) - message_at).total_seconds() * 1000
+            )
+        chat_id = str(event.get("chat_id") or "")
+        sender_id = event.get("sender_id")
+        row = (
+            message_at,
+            latency_ms,
+            int(chat_id) if chat_id.isdigit() else None,
+            event.get("chat_title"),
+            event.get("listener"),
+            sorted(event.get("niches") or []),
+            event.get("country"),
+            event.get("message_type"),
+            _to_int(event.get("confidence")),
+            int(event.get("subscribers_matched") or 0),
+            int(event.get("delivered") or 0),
+            str(event.get("outcome") or "unknown"),
+            event.get("message_hash"),
+            int(sender_id) if isinstance(sender_id, int) else None,
+        )
+        self._spawn(self._insert_lead_event(row))
+
+    async def _insert_lead_event(self, row: tuple) -> None:
+        if self._pool is None:
+            return
+        try:
+            await self._pool.execute(
+                f"INSERT INTO {SCHEMA}.lead_events (message_at, latency_ms, chat_id, "
+                f"chat_title, listener_name, niches, country, message_type, confidence, "
+                f"subscribers_matched, delivered, outcome, message_hash, sender_id) "
+                f"VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                *row,
+            )
+        except Exception as e:
+            logger.warning("[ListenerStatePG] insert lead event failed: %s", e)
 
     async def _upsert_known(self, rows: list[tuple]) -> None:
         if not rows or self._pool is None:
@@ -242,6 +317,13 @@ class ListenerStatePG:
         task = asyncio.create_task(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+
+def _to_int(value: Any) -> int | None:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
 
 
 def _parse_dt(value: Any) -> datetime | None:
