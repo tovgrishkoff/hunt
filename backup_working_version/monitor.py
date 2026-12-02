@@ -485,7 +485,26 @@ DEMAND_ONLY_NICHES = {
 NICHE_ALIASES: Dict[str, Set[str]] = {
     "Сдача недвижимости": {"Сдача недвижимости", "Недвижимость (Предложение)"},
     "Недвижимость (Предложение)": {"Сдача недвижимости", "Недвижимость (Предложение)"},
+    # Подписки в боте сохранялись как «Космеология»; монитор ищет «Косметология».
+    "Косметология": {"Косметология", "Космеология"},
+    "Космеология": {"Косметология", "Космеология"},
 }
+
+BEAUTY_AI_ROUTE_NICHES = ("Маникюр", "Реснички")
+BEAUTY_QUESTION_MARKERS = [
+    "кто то делает",
+    "кто-то делает",
+    "кто делает",
+    "кто наращивает",
+    "где сделать",
+    "где делают",
+    "где можно сделать",
+    "делаешь",
+    "делаете",
+    "у кого",
+    "есть мастер",
+    "есть мастера",
+]
 
 REAL_ESTATE_NEGATIVE_KEYWORDS = {
     "топпер",
@@ -1043,6 +1062,7 @@ class MessageMonitor:
             found_niches = self._postprocess_niches(message_text, found_niches)
             found_niches = self._resolve_realty_demand_vs_sale(message_text, found_niches)
 
+        beauty_ai_route = False
         if found_niches:
             logger.info(f"✅ Pre-filter: ниши найдены по паттернам: {found_niches}. AI не вызываем.")
 
@@ -1067,7 +1087,11 @@ class MessageMonitor:
                 "есть ли",
                 "кто может",
                 "кто умеет",
+                "кто снимет",
+                "кто снимает",
+                "кто делает",
                 "посоветуй",
+                "на заказ",
             ]
             offer_markers = [
                 "предлагаю",
@@ -1114,9 +1138,13 @@ class MessageMonitor:
                 "looking for",
                 "need a",
                 "need an",
+                "need",
                 "seeking",
                 "want to rent",
                 "to rent",
+                "video shooting",
+                "videographer",
+                "videograph",
                 "ваканси",
                 "требуется",
                 "remote",
@@ -1133,9 +1161,17 @@ class MessageMonitor:
                 "портфолио",
                 # НЕ голое «пишите» / «пишу в лс» — почти каждый лид так пишет
             ]
-            # «на заказ» у исполнителя ≠ спрос клиента
+            if found_niches & set(BEAUTY_AI_ROUTE_NICHES):
+                search_markers = search_markers + BEAUTY_QUESTION_MARKERS
+            # «делаю/шью X на заказ» у исполнителя ≠ спрос клиента.
+            # Но «рилсы/видео/съёмка на заказ» — как раз клиентский спрос, не трогаем.
             # «вам не нужно» / «не нужно заниматься» — риторика продавца, не ПОИСК
-            text_for_intent = re.sub(r"\bна\s+заказ\b", " ", text)
+            text_for_intent = re.sub(
+                r"(?i)\b(?:делаю|делаем|шью|шьём|шьем|вяжу|готовлю|пеку|рисую|"
+                r"создаю|принимаю)\b.{0,40}\bна\s+заказ\b",
+                " ",
+                text,
+            )
             text_for_intent = re.sub(
                 r"(?i)\b(?:вам\s+)?не\s+нуж(?:но|ен|на|ны)\b",
                 " ",
@@ -1157,6 +1193,11 @@ class MessageMonitor:
                 msg_type = "ПОИСК"
             elif has_offer:
                 msg_type = "ПРЕДЛОЖЕНИЕ"
+            elif found_niches & set(BEAUTY_AI_ROUTE_NICHES):
+                logger.info(
+                    f"🤔 Бьюти-ниша {found_niches} без маркера спроса — отправляем в AI"
+                )
+                beauty_ai_route = True
             else:
                 # Голое упоминание ниши без спроса/оффера — не лид
                 # (иначе «халтурка, фотограф участков» уходило как ОБЩЕНИЕ/фотограф)
@@ -1174,17 +1215,19 @@ class MessageMonitor:
                     "reason": "ОБЩЕНИЕ без лид-интента — не рассылаем",
                 }
 
-            result = {
-                "message_type": msg_type,
-                "is_spam": False,
-                "niches": list(found_niches),
-                "context": f"Найдены паттерны: {', '.join(found_niches)}",
-                "urgency": "не срочно",
-                "budget": "",
-                "confidence": 100,
-                "reason": "Pre-filter: ниши найдены паттернами, AI не нужен",
-            }
-            return self._apply_demand_only_filter(result, message_text)
+            if not beauty_ai_route:
+                result = {
+                    "message_type": msg_type,
+                    "is_spam": False,
+                    "niches": list(found_niches),
+                    "context": f"Найдены паттерны: {', '.join(found_niches)}",
+                    "urgency": "не срочно",
+                    "budget": "",
+                    "confidence": 100,
+                    "reason": "Pre-filter: ниши найдены паттернами, AI не нужен",
+                }
+                return self._apply_demand_only_filter(result, message_text)
+            found_niches = set()
 
         # 3. INTENT FILTER (бесплатно)
         intent_keywords = [
@@ -1246,7 +1289,7 @@ class MessageMonitor:
         )
         has_intent = any(
             re.search(kw, text_for_intent, re.IGNORECASE) for kw in intent_keywords
-        )
+        ) or self._beauty_niche_hit(text_for_intent)
         if not has_intent:
             return {
                 "message_type": "ОБЩЕНИЕ",
@@ -1283,7 +1326,7 @@ class MessageMonitor:
         prefer_sniper_first = os.getenv(
             "AI_PREFER_SNIPER_FIRST", "1"
         ).strip().lower() in ("1", "true", "yes", "on")
-        if prefer_sniper_first:
+        if prefer_sniper_first and not beauty_ai_route:
             sniper_first = self._classify_with_sniper(message_text)
             if sniper_first is not None and sniper_first.get("niches"):
                 logger.info(
@@ -1630,13 +1673,20 @@ class MessageMonitor:
         msg_type = (result.get("message_type") or "").upper()
         text_l = (message_text or "").lower()
 
-        # Explicit client demand — never treat as seller voice
+        # Explicit client demand — never treat as seller voice.
+        # «вам не нужно заниматься» — риторика продавца, не спрос.
+        text_for_demand = re.sub(
+            r"(?i)\b(?:вам\s+)?не\s+нуж(?:но|ен|на|ны)\b",
+            " ",
+            text_l,
+        )
         has_client_demand = bool(
             re.search(
                 r"(?i)(?<![А-Яа-яЁёA-Za-z])(ищу|ищем|ищет|нужен|нужна|нужны|нужно|"
-                r"требуется|сниму|снимем|куплю|подскажите|посоветуйте)"
+                r"требуется|сниму|снимем|куплю|подскажите|посоветуйте|"
+                r"looking\s+for|\bneed\b)"
                 r"(?![А-Яа-яЁёA-Za-z])",
-                text_l,
+                text_for_demand,
             )
         )
 
@@ -1744,6 +1794,40 @@ class MessageMonitor:
                 logger.info("🔍 Барахолка/одежда с CTA «фото»: убираем Фото/Видео")
                 if not niches:
                     return set()
+
+        # «съёмка видео / снять рилс / videographer» часто матчит только Фотограф
+        # из‑за голого «съёмк» — возвращаем Видеограф.
+        video_demand = bool(
+            re.search(
+                r"(?i)("
+                r"видеограф|видеомейкер|videograph|video\s*maker|"
+                r"видеосъ[её]мк|видеосъемк|видео\s*монтаж|монтаж\w*\s+видео|"
+                r"съ[её]мк\w*\s+видео|видео\s+съ[её]мк|"
+                r"снима\w*.{0,40}\bвидео\b|\bвидео\b.{0,40}снима\w*|"
+                r"снять\s+видео|снимет\s+видео|снимает\s+видео|video\s*shoot|"
+                r"\b(reels|рилс\w*)\b|\bвидео\b|"
+                r"видео\s+для\s+(youtube|tiktok|инст)|"
+                r"съ[её]мк\w*\s+для\s+(youtube|tiktok)"
+                r")",
+                text_lower,
+            )
+        )
+        photo_anchor = bool(
+            re.search(
+                r"(?i)(фотограф|фотосесс|пофотк|фотографир|\bфото\b|pinterest|пинтерест)",
+                text_lower,
+            )
+        )
+        if video_demand and "Видеограф" not in niches:
+            if "Фотограф" in niches or re.search(
+                r"(?i)(ищ(у|ем)|нуж(ен|на|ны|но)|кто|looking\s+for|need)",
+                text_lower,
+            ):
+                niches.add("Видеограф")
+                logger.info("🔍 Видео-спрос: добавляем нишу 'Видеограф'")
+        if video_demand and not photo_anchor and "Фотограф" in niches:
+            niches.discard("Фотограф")
+            logger.info("🔍 Чистый видео-спрос: убираем ложный 'Фотограф'")
         
         # --- НОВОЕ: Блокировка криминального контекста для фотографов ---
         if "Фотограф" in niches or "Видеограф" in niches:
@@ -1908,6 +1992,16 @@ class MessageMonitor:
             expanded.add(niche)
             expanded.update(NICHE_ALIASES.get(niche, set()))
         return expanded
+
+    def _beauty_niche_hit(self, text: str) -> bool:
+        """Маникюр/реснички по регуляркам: пропускаем гейт намерения и идём в AI."""
+        for niche in BEAUTY_AI_ROUTE_NICHES:
+            if any(
+                re.search(kw, text, re.IGNORECASE)
+                for kw in self.patterns.get(niche, [])
+            ):
+                return True
+        return False
 
     def _resolve_realty_demand_vs_sale(
         self, message_text: str, niches: Set[str]
@@ -2691,6 +2785,9 @@ class MessageMonitor:
         sender_first_name: str = None,
         sender_last_name: str = None,
         sender_is_bot: bool = False,
+        chat_id: str = None,
+        listener: str = None,
+        message_at=None,
     ):
         """Обработка сообщения, полученного от подписчика"""
         if not message_text:
@@ -2827,8 +2924,28 @@ class MessageMonitor:
             )
             all_subscribers.update(subscribers)
         
+        lead_event = {
+            "chat_id": chat_id,
+            "chat_title": chat_title,
+            "listener": listener,
+            "message_at": message_at,
+            "niches": sorted(found_niches),
+            "country": chat_country,
+            "message_type": message_type,
+            "confidence": confidence,
+            "subscribers_matched": len(all_subscribers),
+            "sender_id": sender_id,
+        }
+
         if not all_subscribers:
             logger.info("❌ Подписчики не найдены, сообщение не будет разослано")
+            outcome = "no_subscribers_niche"
+            if chat_country:
+                for niche in lookup_niches:
+                    if await self.db.get_subscribers_for_niche(niche, country=None):
+                        outcome = "no_subscribers_country"
+                        break
+            self._emit_lead_event(lead_event, outcome)
             return
 
         logger.info(f"👥 Всего найдено {len(all_subscribers)} уникальных подписчиков: {all_subscribers}")
@@ -2845,6 +2962,7 @@ class MessageMonitor:
         
         # Создаем уникальный ID для сообщения для кнопок
         message_id = self._create_message_hash(message_text, sender_id or 0)
+        lead_event["message_hash"] = message_id
 
         # Кэш текста для кнопки «Отметить как спам» (bot читает по message_id)
         try:
@@ -2861,8 +2979,10 @@ class MessageMonitor:
         # Проверяем глобальную блокировку (если сообщение помечено как спам или нерелевантное несколько раз)
         if self._is_message_globally_blocked(message_id):
             logger.warning(f"🚫 Сообщение {message_id} заблокировано глобально, не отправляем никому")
+            self._emit_lead_event(lead_event, "blocked")
             return
         
+        delivered = 0
         # Рассылка всем подписчикам найденных ниш
         for user_id in all_subscribers:
             try:
@@ -2894,6 +3014,7 @@ class MessageMonitor:
                 # Дополнительная проверка глобальной блокировки (на случай, если блокировка произошла во время рассылки)
                 if self._is_message_globally_blocked(message_id):
                     logger.warning(f"🚫 Сообщение {message_id} заблокировано глобально во время рассылки, прекращаем отправку")
+                    self._emit_lead_event(lead_event, "blocked", delivered)
                     return
 
                 # Формируем улучшенное уведомление с дополнительной информацией (HTML,
@@ -2996,6 +3117,7 @@ class MessageMonitor:
                     parse_mode="HTML",
                     reply_markup=keyboard
                 )
+                delivered += 1
                 if sub_status.get("trial_active"):
                     await self.db.increment_trial_leads_count(user_id)
                 logger.info(f"✅ Уведомление с кнопками отправлено пользователю {user_id}")
@@ -3009,7 +3131,18 @@ class MessageMonitor:
                         pass
                 logger.error(f"❌ Ошибка отправки уведомления пользователю {user_id}: {e}")
         
+        self._emit_lead_event(lead_event, "sent" if delivered else "not_delivered", delivered)
         logger.info("=== Обработка сообщения завершена ===")
+
+    def _emit_lead_event(self, event: dict, outcome: str, delivered: int = 0) -> None:
+        """Hand a lead outcome to the optional metrics sink (set by user_monitor_bot)."""
+        sink = getattr(self, "lead_event_sink", None)
+        if sink is None:
+            return
+        try:
+            sink({**event, "outcome": outcome, "delivered": delivered})
+        except Exception as e:
+            logger.warning(f"lead_event_sink failed: {e}")
 
     async def cleanup(self):
         """Очищает ресурсы при завершении работы"""
