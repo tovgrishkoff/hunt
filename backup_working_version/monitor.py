@@ -490,12 +490,27 @@ NICHE_ALIASES: Dict[str, Set[str]] = {
     "Космеология": {"Косметология", "Космеология"},
 }
 
-BEAUTY_AI_ROUTE_NICHES = ("Маникюр", "Реснички")
-BEAUTY_QUESTION_MARKERS = [
+BEAUTY_AI_ROUTE_NICHES = (
+    "Маникюр",
+    "Реснички",
+    "Брови",
+    "Волосы",
+    "Макияж",
+    "Косметология",
+)
+# Разговорный спрос без явного «ищу/нужен»
+SERVICE_QUESTION_MARKERS = [
     "кто то делает",
     "кто-то делает",
     "кто делает",
     "кто наращивает",
+    "кто стриж",
+    "кто стрижёт",
+    "кто стрижет",
+    "кто сдаёт",
+    "кто сдает",
+    "кто организует",
+    "кто проводит",
     "где сделать",
     "где делают",
     "где можно сделать",
@@ -504,7 +519,17 @@ BEAUTY_QUESTION_MARKERS = [
     "у кого",
     "есть мастер",
     "есть мастера",
+    "посоветуйте",
+    "подскажите",
 ]
+BEAUTY_QUESTION_MARKERS = SERVICE_QUESTION_MARKERS
+SERVICE_QUESTION_NICHES = BEAUTY_AI_ROUTE_NICHES + (
+    "Медиа-студия",
+    "Туризм",
+    "Фотограф",
+    "Видеограф",
+    "Мобилографы",
+)
 
 REAL_ESTATE_NEGATIVE_KEYWORDS = {
     "топпер",
@@ -1161,8 +1186,8 @@ class MessageMonitor:
                 "портфолио",
                 # НЕ голое «пишите» / «пишу в лс» — почти каждый лид так пишет
             ]
-            if found_niches & set(BEAUTY_AI_ROUTE_NICHES):
-                search_markers = search_markers + BEAUTY_QUESTION_MARKERS
+            if found_niches & set(SERVICE_QUESTION_NICHES):
+                search_markers = search_markers + SERVICE_QUESTION_MARKERS
             # «делаю/шью X на заказ» у исполнителя ≠ спрос клиента.
             # Но «рилсы/видео/съёмка на заказ» — как раз клиентский спрос, не трогаем.
             # «вам не нужно» / «не нужно заниматься» — риторика продавца, не ПОИСК
