@@ -142,7 +142,10 @@
     "promotion_hannah_mann",
     "promotion_anna_wiggins",
     "promotion_kevin_jimenez",
-    "promotion_lauren_green"
+    "promotion_lauren_green",
+    "promotion_suzan_thompson",
+    "promotion_luic_bruce",
+    "promotion_Nicegram"
   ],
   "limits": {
     "max_dm_per_day_per_account": 2,
@@ -159,7 +162,10 @@
       "promotion_hannah_mann": 1,
       "promotion_anna_wiggins": 1,
       "promotion_kevin_jimenez": 1,
-      "promotion_lauren_green": 1
+      "promotion_lauren_green": 1,
+      "promotion_suzan_thompson": 1,
+      "promotion_luic_bruce": 1,
+      "promotion_Nicegram": 1
     },
     "max_dm_per_run": 2,
     "min_delay_between_dm_sec": 90,

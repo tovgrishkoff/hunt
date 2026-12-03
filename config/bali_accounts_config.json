@@ -1,16 +1,13 @@
 {
   "allowed_accounts": [],
   "join_accounts": [
-    "promotion_suzan_thompson",
-    "promotion_luic_bruce",
-    "promotion_shanon_armstrong",
-    "promotion_Nicegram"
+    "promotion_shanon_armstrong"
   ],
   "description": "Конфигурация аккаунтов для системы Bali - аккаунты для постинга",
   "allowed_accounts_description": "Список session_name аккаунтов, которые ДОЛЖНЫ использоваться в системе Bali для постинга",
   "join_accounts_description": "PeerFlood / join-only: только вступления + просмотр сторис без реакций и без инициации ЛС. Marketer их не берёт.",
-  "last_updated": "2026-11-16",
-  "note": "Маркетолог не трогает fresh-тройку и шестёрку «Путь к себе». Их ведёт scripts/guerrilla_put_k_sebe.py. | Nicegram parked hold — не трогать, не stories/outreach/listen. | 2026-11-16: Suzan+Luic в join_accounts (PeerFlood на ЛС).",
+  "last_updated": "2026-12-03",
+  "note": "Маркетолог не трогает fresh-тройку и шестёрку «Путь к себе». Их ведёт scripts/guerrilla_put_k_sebe.py. | 2026-12-03: Suzan+Luic+Nicegram снова в Lead Hunter writers (1 DM/day). Shanon ещё на PeerFlood pause до 2026-12-05.",
   "excluded_accounts": [
     "promotion_artem_knyazev",
     "promotion_daniil_birg",
@@ -37,7 +34,7 @@
     "promotion_kevin_jimenez",
     "promotion_jessica_oconnor"
   ],
-  "excluded_reason": "fresh soft pipeline и guerrilla_put_k_sebe держатся вне основного marketer; Suzan/Luic — join-only через join_accounts",
+  "excluded_reason": "fresh soft pipeline и guerrilla_put_k_sebe держатся вне основного marketer; outreach writers могут быть excluded для marketer, но слать ЛС через leadhunter_outreach",
   "listener_accounts": [
     "promotion_Masha Sinugina",
     "promotion_alex_ever",
@@ -67,6 +64,6 @@
     "promotion_shanon_armstrong",
     "promotion_suzan_thompson"
   ],
-  "nicegram_mode": "join_stories",
-  "notes_nicegram": "Nicegram: join groups + story views only (no group posting until write-ready)."
+  "nicegram_mode": "outreach_writer",
+  "notes_nicegram": "Nicegram: back in Lead Hunter writers (1 DM/day). Soft ramp after long park; no group posting until write-ready."
 }
