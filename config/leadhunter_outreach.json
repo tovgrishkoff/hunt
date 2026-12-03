@@ -123,9 +123,11 @@
   },
   "recovery": {
     "auto_resume_hours": 6,
+    "halt_hours_on_complaint": 1,
     "demote_to_join_on_complaint": true,
     "restart_account_manager_on_demote": true,
-    "bali_accounts_config_path": "/home/tovgrishkoff/PIAR/telegram_promotion_system_bali/bali_accounts_config.json"
+    "bali_accounts_config_path": "/home/tovgrishkoff/PIAR/telegram_promotion_system_bali/bali_accounts_config.json",
+    "note": "PeerFlood → pause THAT writer (12h→72h backoff) + demote to join+stories + short 1h farm cool-down. After until expires: AUTO-RESTORE removes writer from join_accounts and puts them back in rotation. Full halt only if zero healthy writers."
   },
   "writers": [
     "promotion_artem_knyazev",
@@ -159,12 +161,13 @@
       "promotion_kevin_jimenez": 1,
       "promotion_lauren_green": 1
     },
-    "max_dm_per_run": 1,
+    "max_dm_per_run": 2,
     "min_delay_between_dm_sec": 90,
     "max_delay_between_dm_sec": 180,
     "min_lead_age_minutes": 10,
     "max_lead_age_hours": 72,
-    "pause_hours_on_peer_flood": 6,
+    "pause_hours_on_peer_flood": 12,
+    "pause_hours_on_peer_flood_max": 72,
     "pause_hours_on_privacy": 24,
     "stop_on_floodwait": true
   },

@@ -3,7 +3,6 @@
   "join_accounts": [
     "promotion_suzan_thompson",
     "promotion_luic_bruce",
-    "promotion_daniil_birg",
     "promotion_shanon_armstrong",
     "promotion_Nicegram"
   ],
@@ -31,7 +30,12 @@
     "promotion_rod_shaihutdinov",
     "promotion_olesya_slobogenko",
     "promotion_dao_bro",
-    "promotion_alex_ever"
+    "promotion_alex_ever",
+    "promotion_sabrina_morgan",
+    "promotion_suzzane_pearson",
+    "promotion_anna_wiggins",
+    "promotion_kevin_jimenez",
+    "promotion_jessica_oconnor"
   ],
   "excluded_reason": "fresh soft pipeline и guerrilla_put_k_sebe держатся вне основного marketer; Suzan/Luic — join-only через join_accounts",
   "listener_accounts": [

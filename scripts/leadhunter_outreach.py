@@ -18,8 +18,11 @@
   - паузы с полом min_delay_floor_sec
   - только в рабочие часы timezone
   - {имя} в тексте
-  - PeerFlood/ban: пауза только этого writer → join+сторис; живые продолжают
-  - глобальный halt только если не осталось живых writers; авто-снятие через N часов
+  - PeerFlood/ban: writer → join+сторис; пауза с backoff (12h → 24h → 48h → max 72h)
+  - после until паузы: AUTO-RESTORE → убрать из join_accounts, снова в строй writers
+  - повторный flood до снятия/сразу после → страйк++; успешный DM сбрасывает страйки
+  - текущий run стоп + короткий farm cool-down (~1ч)
+  - полный halt только если живых writers не осталось
 """
 
 from __future__ import annotations
@@ -186,15 +189,44 @@ def _auto_resume_hours(cfg: Dict[str, Any]) -> float:
 
 
 def _peer_flood_pause_hours(cfg: Dict[str, Any]) -> float:
-    return float((cfg.get("limits") or {}).get("pause_hours_on_peer_flood") or 6)
+    return float((cfg.get("limits") or {}).get("pause_hours_on_peer_flood") or 12)
+
+
+def _peer_flood_pause_hours_for(
+    cfg: Dict[str, Any], state: Dict[str, Any], session: str
+) -> Tuple[float, int]:
+    """Escalating pause: base * 2^(strikes-1), capped. Returns (hours, strike_n)."""
+    limits = cfg.get("limits") or {}
+    base = float(limits.get("pause_hours_on_peer_flood") or 12)
+    cap = float(limits.get("pause_hours_on_peer_flood_max") or 72)
+    strikes_map = state.setdefault("peer_flood_strikes", {})
+    prev = int(strikes_map.get(session) or 0)
+    strike_n = prev + 1
+    strikes_map[session] = strike_n
+    hours = min(cap, base * (2 ** max(0, strike_n - 1)))
+    return hours, strike_n
+
+
+def _clear_peer_flood_strike(state: Dict[str, Any], session: Optional[str]) -> None:
+    if not session:
+        return
+    strikes = state.get("peer_flood_strikes") or {}
+    if session in strikes:
+        strikes.pop(session, None)
+        state["peer_flood_strikes"] = strikes
 
 
 def _maybe_auto_resume_halt(cfg: Dict[str, Any], state: Dict[str, Any]) -> bool:
-    """Снять send_halted после auto_resume_hours, чтобы живые writers снова слали."""
+    """Снять send_halted после halt/auto_resume hours."""
     halted = state.get("send_halted")
     if not halted:
         return False
-    hours = _auto_resume_hours(cfg)
+    hours = float(
+        (halted.get("auto_resume_hours") if isinstance(halted, dict) else None)
+        or _recovery(cfg).get("halt_hours_on_complaint")
+        or _auto_resume_hours(cfg)
+        or 6
+    )
     at = _parse_ts(halted.get("at") if isinstance(halted, dict) else None)
     if at is None or (_now() - at) >= timedelta(hours=hours):
         logger.warning(
@@ -245,15 +277,32 @@ def _demote_writer_to_join(
     reason: str,
 ) -> None:
     """Пауза writer + перевод в join_accounts (сторис/вступления), без инициации ЛС."""
-    hours = _peer_flood_pause_hours(cfg)
-    _pause_account(state, session, hours, reason)
+    if _is_complaint_result(reason) or reason in {
+        "peer_flood",
+        "banned",
+        "floodwait",
+        "floodwait_stop",
+    }:
+        hours, strike_n = _peer_flood_pause_hours_for(cfg, state, session)
+    else:
+        hours, strike_n = _peer_flood_pause_hours(cfg), 1
+    _pause_account(state, session, hours, f"{reason} (strike {strike_n})")
     until = _now() + timedelta(hours=hours)
     state.setdefault("demoted_to_join", {})[session] = {
         "at": _now().isoformat(),
         "until": until.isoformat(),
         "reason": reason,
         "mode": "join_stories",
+        "strike": strike_n,
+        "pause_hours": hours,
     }
+    logger.warning(
+        "Writer %s demoted/paused %.1fh (strike=%s reason=%s). PeerFlood often lasts >6h.",
+        session,
+        hours,
+        strike_n,
+        reason,
+    )
     if not bool(_recovery(cfg).get("demote_to_join_on_complaint", True)):
         return
 
@@ -266,23 +315,25 @@ def _demote_writer_to_join(
         except Exception as e:
             logger.warning("demote: cannot read %s: %s", path, e)
             continue
+        path_changed = False
         joins = [s for s in (data.get("join_accounts") or []) if s]
         if session not in joins:
             joins.append(session)
             data["join_accounts"] = joins
-            changed = True
+            path_changed = True
         excl = [s for s in (data.get("excluded_accounts") or []) if s]
         if session not in excl:
             excl.append(session)
             data["excluded_accounts"] = excl
-            changed = True
+            path_changed = True
         # Marketer читает только allowed_accounts — убрать оттуда на всякий.
         allowed = [s for s in (data.get("allowed_accounts") or []) if s and s != session]
         if allowed != list(data.get("allowed_accounts") or []):
             data["allowed_accounts"] = allowed
-            changed = True
-        if changed:
+            path_changed = True
+        if path_changed:
             _save_json(path, data)
+            changed = True
             logger.warning(
                 "Demoted %s → join+stories in %s (%s, pause %.1fh)",
                 session,
@@ -292,6 +343,107 @@ def _demote_writer_to_join(
             )
     if changed and bool(_recovery(cfg).get("restart_account_manager_on_demote", True)):
         _restart_account_manager()
+
+
+def _promote_writer_from_join(cfg: Dict[str, Any], session: str) -> bool:
+    """Убрать writer из join_accounts после истечения PeerFlood-паузы.
+
+    excluded_accounts не трогаем: многие writers там намеренно (вне marketer).
+    """
+    changed = False
+    for path in _bali_accounts_config_paths(cfg):
+        if not path.exists():
+            continue
+        try:
+            data = _load_json(path)
+        except Exception as e:
+            logger.warning("restore: cannot read %s: %s", path, e)
+            continue
+        joins = [s for s in (data.get("join_accounts") or []) if s]
+        if session not in joins:
+            continue
+        data["join_accounts"] = [s for s in joins if s != session]
+        _save_json(path, data)
+        changed = True
+        logger.info("Restored %s ← join_accounts in %s", session, path)
+    return changed
+
+
+def _maybe_restore_expired_demotions(
+    cfg: Dict[str, Any], state: Dict[str, Any]
+) -> List[str]:
+    """Вернуть writers в строй после until паузы/demote.
+
+    - writers с истёкшим until: убрать из join_accounts + очистить state
+    - не-writers (suzan/luic/nicegram): join_accounts не трогаем, только чистим
+      протухшие записи state
+    - активные паузы (until > now) не трогаем
+    """
+    writers = {str(s) for s in (cfg.get("writers") or []) if s}
+    demoted = dict(state.get("demoted_to_join") or {})
+    paused = dict(state.get("paused_accounts") or {})
+    now = _now()
+    restored: List[str] = []
+    state_dirty = False
+    configs_changed = False
+
+    # Снести протухшие paused_accounts (для всех).
+    for session, row in list(paused.items()):
+        until = _parse_ts(row.get("until") if isinstance(row, dict) else None)
+        if until is not None and until <= now:
+            paused.pop(session, None)
+            state_dirty = True
+
+    candidates: List[str] = []
+    for session, row in list(demoted.items()):
+        until = _parse_ts(row.get("until") if isinstance(row, dict) else None)
+        still_paused = bool(_is_account_paused({"paused_accounts": paused}, session))
+        if still_paused:
+            continue
+        if until is not None and until > now:
+            continue
+        candidates.append(session)
+
+    # Writers с протухшей паузой, даже если demoted_to_join уже очищен.
+    for session in writers:
+        if session in candidates:
+            continue
+        if session in (state.get("paused_accounts") or {}) and session not in paused:
+            # была протухшая пауза — кандидат на restore из join, если ещё там
+            candidates.append(session)
+
+    for session in sorted(set(candidates)):
+        if session not in writers:
+            # Permanent join-only / не writer — только state cleanup.
+            if session in demoted:
+                demoted.pop(session, None)
+                state_dirty = True
+            continue
+        if _promote_writer_from_join(cfg, session):
+            configs_changed = True
+        if session in demoted:
+            demoted.pop(session, None)
+            state_dirty = True
+        if session in paused:
+            paused.pop(session, None)
+            state_dirty = True
+        restored.append(session)
+        logger.warning(
+            "AUTO-RESTORE: %s back in writers after PeerFlood pause expired",
+            session,
+        )
+
+    if state_dirty or restored:
+        state["demoted_to_join"] = demoted
+        state["paused_accounts"] = paused
+    if restored:
+        state["last_writers_restored_at"] = now.isoformat()
+        state["last_writers_restored"] = restored
+    if configs_changed and bool(
+        _recovery(cfg).get("restart_account_manager_on_demote", True)
+    ):
+        _restart_account_manager()
+    return restored
 
 
 def _healthy_writers(cfg: Dict[str, Any], state: Dict[str, Any]) -> List[str]:
@@ -314,9 +466,17 @@ def _note_send_result(
     result: str,
     writer: Optional[str] = None,
 ) -> bool:
-    """Обновить streak жалоб. True = остановить текущий run (не обязательно навсегда)."""
+    """Обновить streak жалоб.
+
+    True = остановить текущий run.
+    - сгоревший writer всегда на паузу (join+stories)
+    - короткий farm cool-down (halt_hours_on_complaint), если >0 и есть живые
+    - длинный halt только если живых writers не осталось
+    """
     if result in {"sent", "dry_run", "privacy", "dead_peer", "peer_is_bot", "waiting_reply"}:
         state["consecutive_complaints"] = 0
+        if result == "sent":
+            _clear_peer_flood_strike(state, writer)
         return False
 
     if not _is_complaint_result(result):
@@ -327,29 +487,53 @@ def _note_send_result(
 
     state["consecutive_complaints"] = int(state.get("consecutive_complaints") or 0) + 1
     healthy = _healthy_writers(cfg, state)
-    if healthy:
+    cool_h = float(_recovery(cfg).get("halt_hours_on_complaint") or 0)
+
+    if not healthy:
+        hours = float(_auto_resume_hours(cfg) or 6)
+        state["send_halted"] = {
+            "at": _now().isoformat(),
+            "reason": f"no healthy writers left after {result}",
+            "last_result": result,
+            "auto_resume_hours": hours,
+            "last_writer": writer,
+        }
+        logger.error(
+            "MAILING HALTED %.1fh: no healthy writers (last=%s on %s)",
+            hours,
+            result,
+            writer or "?",
+        )
+        return True
+
+    if cool_h > 0:
+        state["send_halted"] = {
+            "at": _now().isoformat(),
+            "reason": (
+                f"short cool-down after {result} on {writer or '?'} "
+                f"({cool_h}h) — protect farm, then resume other writers"
+            ),
+            "last_result": result,
+            "auto_resume_hours": cool_h,
+            "last_writer": writer,
+            "healthy_left": healthy,
+            "kind": "cool_down",
+        }
         logger.warning(
-            "Complaint %s on %s — demoted to join/stories; healthy writers continue: %s",
+            "Cool-down %.1fh after %s on %s; then resume %s healthy writers. "
+            "Stopping this run only.",
+            cool_h,
+            result,
+            writer or "?",
+            len(healthy),
+        )
+    else:
+        logger.warning(
+            "Complaint %s on %s — demoted; stop this run, next cron uses: %s",
             result,
             writer or "?",
             ", ".join(healthy),
         )
-        # Не жжём остальных: мягко выходим из текущего run, без вечного halt.
-        return True
-
-    hours = _auto_resume_hours(cfg)
-    state["send_halted"] = {
-        "at": _now().isoformat(),
-        "reason": f"no healthy writers left after {result}",
-        "last_result": result,
-        "auto_resume_hours": hours,
-        "last_writer": writer,
-    }
-    logger.error(
-        "MAILING HALTED: no healthy writers (last=%s). Auto-resume in %.1fh",
-        result,
-        hours,
-    )
     return True
 
 
@@ -1309,7 +1493,8 @@ async def cmd_send_async(cfg: Dict[str, Any], state: Dict[str, Any], limit: int,
     if live and not cfg.get("send_enabled"):
         logger.error("Refusing live send: send_enabled=false in config")
         return 2
-    if _maybe_auto_resume_halt(cfg, state):
+    restored = _maybe_restore_expired_demotions(cfg, state)
+    if restored or _maybe_auto_resume_halt(cfg, state):
         save_state(cfg, state)
     if state.get("send_halted"):
         halted = state.get("send_halted") or {}
@@ -1384,15 +1569,14 @@ async def cmd_send_async(cfg: Dict[str, Any], state: Dict[str, Any], limit: int,
         try:
             result = await _send_one(cfg, state, accounts, plan, live=live)
         except FloodWaitError:
-            results["floodwait_stop"] = results.get("floodwait_stop", 0) + 1
-            # demote already done inside _send_one path via raise after _demote;
-            # still record streak / possible halt-if-none
+            results["floodwait"] = results.get("floodwait", 0) + 1
             _note_send_result(state, cfg, "floodwait_stop", writer=writer or None)
+            results["halted_stop"] = results.get("halted_stop", 0) + 1
             save_state(cfg, state)
             break
         results[result] = results.get(result, 0) + 1
         if _note_send_result(state, cfg, result, writer=writer or None):
-            results["soft_stop"] = results.get("soft_stop", 0) + 1
+            results["halted_stop"] = results.get("halted_stop", 0) + 1
             save_state(cfg, state)
             break
         save_state(cfg, state)
@@ -1408,6 +1592,9 @@ async def cmd_followup_async(
     if live and not cfg.get("send_enabled"):
         logger.error("Refusing live followup: send_enabled=false in config")
         return 2
+    restored = _maybe_restore_expired_demotions(cfg, state)
+    if restored:
+        save_state(cfg, state)
     if not _within_work_hours(cfg):
         local = _now().astimezone(_tzinfo(cfg))
         logger.info("Outside work hours (%s). Skip followup.", local.strftime("%Y-%m-%d %H:%M %Z"))
@@ -1612,7 +1799,7 @@ async def cmd_followup_async(
         except PeerFloodError:
             _note_send_result(state, cfg, "peer_flood", writer=writer)
             results["peer_flood"] = results.get("peer_flood", 0) + 1
-            # не жжём остальных диалогов в этом же run
+            # бережём остальные акки — стоп followup run + halt рассылки
             break
         except UserPrivacyRestrictedError:
             row["followup_skipped"] = "privacy"
@@ -1635,6 +1822,9 @@ async def cmd_followup_async(
 
 
 def cmd_status(cfg: Dict[str, Any], state: Dict[str, Any]) -> int:
+    restored = _maybe_restore_expired_demotions(cfg, state)
+    if restored:
+        save_state(cfg, state)
     queue = state.get("queue") or []
     by_status: Dict[str, int] = {}
     for item in queue:
@@ -1644,6 +1834,8 @@ def cmd_status(cfg: Dict[str, Any], state: Dict[str, Any]) -> int:
     print("send_halted:", state.get("send_halted"))
     print("consecutive_complaints:", state.get("consecutive_complaints") or 0)
     print("recovery:", _recovery(cfg))
+    print("restored_now:", restored)
+    print("last_writers_restored:", state.get("last_writers_restored"))
     print("demoted_to_join:", state.get("demoted_to_join") or {})
     print("healthy_writers:", _healthy_writers(cfg, state))
     print("last_auto_resume_at:", state.get("last_auto_resume_at"))
