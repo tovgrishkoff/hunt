@@ -15,7 +15,8 @@ PY="$ROOT/.venv/bin/python3"
 LOG="$ROOT/logs/leadhunter_outreach_send.log"
 LOCK="/tmp/leadhunter_outreach_send.lock"
 # Soft: config still caps max_dm_per_run / per-account daily
-LIMIT="${SEND_LIMIT:-1}"
+# Load: default 4/run (~6 runs → ~24/day); override with SEND_LIMIT=N
+LIMIT="${SEND_LIMIT:-4}"
 
 mkdir -p "$ROOT/logs"
 
