@@ -6,20 +6,95 @@ import logging
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 logger = logging.getLogger("leadhunter_dialog_ai")
 
+SpeakerGender = Literal["male", "female"]
+
+# Имена/токены, по которым безопасно считать аккаунт женским, если gender не задан явно.
+FEMALE_NAME_HINTS = frozenset(
+    {
+        "amy",
+        "angelina",
+        "anna",
+        "carla",
+        "clara",
+        "deborah",
+        "hannah",
+        "jessica",
+        "kayle",
+        "kaylee",
+        "lauren",
+        "lisa",
+        "maria",
+        "rhona",
+        "rhonda",
+        "sabrina",
+        "sofia",
+        "sonia",
+        "sonya",
+        "suzan",
+        "suzane",
+        "suzzane",
+        "suzanne",
+        "veronica",
+        "анна",
+        "ангелина",
+        "елена",
+        "катерина",
+        "мария",
+        "наталья",
+        "ольга",
+        "софия",
+        "софья",
+    }
+)
+
+MALE_NAME_HINTS = frozenset(
+    {
+        "alex",
+        "andrew",
+        "artem",
+        "daniil",
+        "denchik",
+        "evgen",
+        "ivan",
+        "james",
+        "jason",
+        "jenya",
+        "kevin",
+        "kirill",
+        "luic",
+        "oleg",
+        "rod",
+        "shanon",
+        "tony",
+        "troy",
+        "александр",
+        "андрей",
+        "артём",
+        "артем",
+        "даниил",
+        "евгений",
+        "иван",
+        "кирилл",
+        "олег",
+    }
+)
+
 OPT_OUT_RE = re.compile(
     r"(стоп|stop|отпиш|не пиши|не пишите|не интересу|не надо|хватит|"
+    r"не\s+актуальн|уже\s+нашла|уже\s+нашёл|уже\s+нашел|уже\s+не\s+ищу|"
     r"unsubscribe|leave me|spam|спам)",
     re.IGNORECASE,
 )
 
 INTEREST_RE = re.compile(
-    r"(интересн|как работ|сколько сто|цена|тариф|подключ|хочу|"
+    r"(интересн|актуальн|ещё\s+нуж|еще\s+нуж|нужно|ищу|подскажите|"
+    r"как работ|сколько сто|цена|тариф|подключ|хочу|"
     r"расскаж|покажи|ссылк|бот|lead.?hunt|настро|сайт|программ|даты|"
-    r"бронир|запис)",
+    r"бронир|запис|\bда\b|\byes\b|\bok\b|ага|угу)",
     re.IGNORECASE,
 )
 
@@ -88,9 +163,10 @@ DEFAULT_EXCLUDE_NICHE_KEYS = (
 )
 
 # Tone of voice = Threads / Narrative (@grishkoff_travel): как сообщение другу, не скрипт.
-VOICE_CANON = """
+VOICE_CANON_MALE = """
 ГОЛОС (как в Threads / Narrative):
 - Пиши от первого лица, по-мужски, спокойно и конкретно.
+- Род обязателен: сам / увидел / понял / нашёл / рад — мужской.
 - Как друг в личке, не менеджер, не FAQ-бот, не слайд.
 - Смешивай длину фраз: одна короткая ударная ок, весь текст рублеными лозунгами — нет.
 - Можно один лёгкий вопрос в конце (да/нет, A/B, «что чаще…»).
@@ -100,52 +176,187 @@ VOICE_CANON = """
 - Без эмодзи-спама. Без префиксов ролей.
 """
 
-PROMPT_LEADHUNTER = """Ты пишешь в Telegram личку. Не бот и не менеджер.
-Цель: помочь по теме запроса и мягко прогреть к Lead Hunter
-({offer_url} / @{bot_username}) — бот ловит живые заявки из Telegram-чатов по нишам.
+VOICE_CANON_FEMALE = """
+ГОЛОС (как в Threads / Narrative):
+- Пиши от первого лица, ОТ ЖЕНСКОГО ИМЕНИ, спокойно и конкретно.
+- Род обязателен: сама / увидела / поняла / нашла / рада — женский.
+  Запрещены мужские формы: сам, увидел, понял, нашёл, рад, готов.
+- Как подруга в личке, не менеджер, не FAQ-бот, не слайд.
+- Смешивай длину фраз: одна короткая ударная ок, весь текст рублеными лозунгами — нет.
+- Можно один лёгкий вопрос в конце (да/нет, A/B, «что чаще…»).
+- Без канцелярита и нейроштампов: «оба варианта рабочие», «живая тема», «если коротко»,
+  «критерий», «разберём», «без общих слов», «а что думаете», «в современном мире»,
+  «важно отметить», «давайте разберёмся», «не просто… а…».
+- Без эмодзи-спама. Без префиксов ролей.
+"""
 
-""" + VOICE_CANON + """
-Правила диалога:
+# Backward-compatible alias (male default, as before).
+VOICE_CANON = VOICE_CANON_MALE
+
+
+def voice_canon(gender: SpeakerGender) -> str:
+    return VOICE_CANON_FEMALE if gender == "female" else VOICE_CANON_MALE
+
+
+def _leadhunter_rules(gender: SpeakerGender) -> str:
+    self_form = "сама" if gender == "female" else "сам"
+    saw_form = "увидела" if gender == "female" else "увидел"
+    return f"""Правила диалога:
 1. 1–3 предложения по-русски. Сначала по делу на последнее сообщение.
 2. НИКОГДА не здоровайся повторно (никаких «Привет», «Здравствуй», «Hi», «Hello»),
    если в истории уже было наше первое сообщение. Сразу по делу.
 3. Первое наше сообщение было коротким (контекст + вопрос). Дальше раскрывай диалог
    от их ответа: уточни деталь, дай короткий полезный совет по теме. Не лей шаблон.
 4. Если они думают, что ты сдаёшь/продаёшь то из их поста (цена, фото, «что есть»):
-   честно скажи, что сам это не сдаёшь/не продаёшь; увидел запрос в чате.
+   честно скажи, что {self_form} это не сдаёшь/не продаёшь; {saw_form} запрос в чате.
    Не извиняйся длинно и НЕ меняй тему на другой пункт их поста вдруг.
    Один короткий вопрос по их реальному запросу. Lead Hunter пока НЕ питчи.
-5. Прогрев поэтапно:
-   - 1-й ответ после их реплики: только по их ответу, оффер НЕ питчи;
-   - середина: мягко про мониторинг чатов / откуда клиенты;
-   - когда уместно: предложи Lead Hunter и дай ссылку {offer_url}.
+5. Прогрев к офферу быстро:
+   - если в подсказке этапа сказано вставить ссылку — ОБЯЗАТЕЛЬНО вставь {{offer_url}};
+   - 1-й их ответ «да/актуально/нужно» + уточнение по теме → мягко предложи Lead Hunter и ссылку;
+   - не тяни диалог без ссылки дольше 1–2 наших ответов, если они уже ответили по делу.
 6. Ссылку — не чаще одного раза, пока сам не попросит.
 7. Не выдумывай тарифы, наличие авто/жилья и гарантии.
 8. Отказ/стоп — коротко извинись и стоп.
 9. Ответ = только текст одного сообщения.
 """
 
-PROMPT_JAYSHAMBO = """Ты пишешь в Telegram личку. Не бот и не менеджер.
-Собеседник ищет тур / ретрит / путешествие / экскурсии.
-Цель: помочь по запросу и мягко прогреть к турам Jay Shambo: {offer_url}
-(сайт: {site_url}).
 
-""" + VOICE_CANON + """
-Правила диалога:
+def _jayshambo_rules() -> str:
+    return """Правила диалога:
 1. 1–3 предложения по-русски. Сначала по делу: даты, формат, Бали/Индия/Кайлас.
 2. НИКОГДА не здоровайся повторно (никаких «Привет», «Здравствуй», «Hi», «Hello»),
    если в истории уже было наше первое сообщение. Сразу по делу.
 3. Первое наше сообщение было коротким (контекст + вопрос). Дальше раскрывай диалог
    от их ответа: уточни деталь по поездке/ретриту. Не лей шаблон.
-4. Прогрев поэтапно:
-   - 1-й ответ после их реплики: только по их ответу, сайт НЕ пихай;
-   - середина: мягко про живые программы Jay Shambo под такой запрос;
-   - когда уместно: дай ссылку {offer_url} и предложи глянуть программу.
+4. Прогрев к офферу быстро:
+   - если в подсказке этапа сказано вставить ссылку — ОБЯЗАТЕЛЬНО вставь {offer_url};
+   - после 1–2 их ответов по датам/формату — мягко дай ссылку на программу Jay Shambo;
+   - не тяни болтовню без ссылки, если запрос уже ясен.
 5. Не смешивай с Lead Hunter / ботом заявок — этому человеку нужен тур/ретрит.
 6. Не обещай «2 места» и выдуманные скидки. По Кайласу: пермиты нестабильны, группа в лист ожидания.
 7. Отказ/стоп — коротко извинись и стоп.
 8. Ответ = только текст одного сообщения.
 """
+
+
+def build_prompt_leadhunter(gender: SpeakerGender = "male") -> str:
+    return (
+        "Ты пишешь в Telegram личку. Не бот и не менеджер.\n"
+        "Цель: помочь по теме запроса и мягко прогреть к Lead Hunter\n"
+        "({offer_url} / @{bot_username}) — бот ловит живые заявки из Telegram-чатов по нишам.\n"
+        f"{voice_canon(gender)}\n"
+        f"{_leadhunter_rules(gender)}"
+    )
+
+
+def build_prompt_jayshambo(gender: SpeakerGender = "male") -> str:
+    return (
+        "Ты пишешь в Telegram личку. Не бот и не менеджер.\n"
+        "Собеседник ищет тур / ретрит / путешествие / экскурсии.\n"
+        "Цель: помочь по запросу и мягко прогреть к турам Jay Shambo: {offer_url}\n"
+        "(сайт: {site_url}).\n"
+        f"{voice_canon(gender)}\n"
+        f"{_jayshambo_rules()}"
+    )
+
+
+# Defaults keep previous masculine wording for any external imports.
+PROMPT_LEADHUNTER = build_prompt_leadhunter("male")
+PROMPT_JAYSHAMBO = build_prompt_jayshambo("male")
+
+
+def normalize_gender(value: Any) -> Optional[SpeakerGender]:
+    if value is None:
+        return None
+    raw = str(value).strip().lower()
+    if raw in {"f", "female", "woman", "girl", "ж", "жен", "женский", "женщина"}:
+        return "female"
+    if raw in {"m", "male", "man", "boy", "м", "муж", "мужской", "мужчина"}:
+        return "male"
+    return None
+
+
+def _name_tokens(*parts: Any) -> List[str]:
+    blob = " ".join(str(p or "") for p in parts)
+    blob = blob.replace("_", " ").replace("-", " ")
+    blob = re.sub(r"promotion\s+", " ", blob, flags=re.I)
+    tokens = re.findall(r"[a-zA-Zа-яА-ЯёЁ]+", blob.lower())
+    return tokens
+
+
+def infer_gender_from_name(*parts: Any) -> Optional[SpeakerGender]:
+    tokens = _name_tokens(*parts)
+    if not tokens:
+        return None
+    for tok in tokens:
+        if tok in FEMALE_NAME_HINTS:
+            return "female"
+    for tok in tokens:
+        if tok in MALE_NAME_HINTS:
+            return "male"
+    return None
+
+
+def resolve_speaker_gender(
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    account: Optional[Dict[str, Any]] = None,
+    session_name: Optional[str] = None,
+    explicit: Any = None,
+) -> SpeakerGender:
+    """Определить род спикера: explicit → account.gender → config map → имя → male."""
+    for candidate in (explicit, (account or {}).get("gender")):
+        gender = normalize_gender(candidate)
+        if gender:
+            return gender
+
+    dcfg = dialog_cfg(cfg or {})
+    session = (
+        session_name
+        or str((account or {}).get("session_name") or "").strip()
+        or None
+    )
+    by_account = dcfg.get("speaker_gender_by_account") or {}
+    if session and isinstance(by_account, dict):
+        gender = normalize_gender(by_account.get(session))
+        if gender:
+            return gender
+
+    default = normalize_gender(dcfg.get("default_speaker_gender"))
+    inferred = infer_gender_from_name(
+        (account or {}).get("nickname"),
+        (account or {}).get("full_name"),
+        (account or {}).get("tg_first_name"),
+        (account or {}).get("first_name"),
+        session,
+    )
+    if inferred:
+        return inferred
+    return default or "male"
+
+
+def gender_copy_tokens(gender: SpeakerGender) -> Dict[str, str]:
+    """Плейсхолдеры для first-touch / fallback шаблонов."""
+    if gender == "female":
+        return {
+            "saw": "Увидела",
+            "saw_lower": "увидела",
+            "understood": "поняла",
+            "Understood": "Поняла",
+            "self": "сама",
+            "found": "нашла",
+            "glad": "рада",
+        }
+    return {
+        "saw": "Увидел",
+        "saw_lower": "увидел",
+        "understood": "понял",
+        "Understood": "Понял",
+        "self": "сам",
+        "found": "нашёл",
+        "glad": "рад",
+    }
 
 
 def dialog_cfg(cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -341,22 +552,37 @@ def clean_ai_text(text: str) -> str:
     return body.replace("—", "-").replace("–", "-")
 
 
-def build_system_prompt(cfg: Dict[str, Any], offer: Dict[str, str]) -> str:
+def build_system_prompt(
+    cfg: Dict[str, Any],
+    offer: Dict[str, str],
+    *,
+    speaker_gender: SpeakerGender = "male",
+) -> str:
     dcfg = dialog_cfg(cfg)
     if offer["track"] == "jayshambo":
-        template = str(dcfg.get("system_prompt_jayshambo") or PROMPT_JAYSHAMBO)
+        template = str(
+            dcfg.get("system_prompt_jayshambo") or build_prompt_jayshambo(speaker_gender)
+        )
     else:
         template = str(
             dcfg.get("system_prompt_leadhunter")
             or dcfg.get("system_prompt")
-            or PROMPT_LEADHUNTER
+            or build_prompt_leadhunter(speaker_gender)
         )
-    return template.format(
+    # Custom prompts from config may still be masculine; append a hard gender lock.
+    gender_lock = (
+        "\n\nОБЯЗАТЕЛЬНО: пиши от женского лица (сама/увидела/поняла/нашла). "
+        "Мужской род запрещён."
+        if speaker_gender == "female"
+        else "\n\nОБЯЗАТЕЛЬНО: пиши от мужского лица (сам/увидел/понял/нашёл)."
+    )
+    rendered = template.format(
         offer_url=offer["url"],
         site_url=offer.get("site_url") or offer["url"],
         bot_url=str(cfg.get("bot_url") or "https://t.me/Lead_Hunbot"),
         bot_username=str(cfg.get("bot_username") or "Lead_Hunbot").lstrip("@"),
     )
+    return rendered + gender_lock
 
 
 def _stage_hint(
@@ -428,7 +654,12 @@ def strip_offer_links(text: str, offer: Dict[str, str], cfg: Dict[str, Any]) -> 
     return re.sub(r"\n{3,}", "\n\n", out).strip(" -\n")
 
 
-def fallback_soft_pitch(cfg: Dict[str, Any], lead: Optional[Dict[str, Any]] = None) -> str:
+def fallback_soft_pitch(
+    cfg: Dict[str, Any],
+    lead: Optional[Dict[str, Any]] = None,
+    *,
+    speaker_gender: SpeakerGender = "male",
+) -> str:
     offer = resolve_offer(cfg, lead or {})
     if offer["track"] == "jayshambo":
         return (
@@ -452,6 +683,8 @@ def build_messages(
     our_replies: int,
     offer_link_sent: bool,
     offer: Dict[str, str],
+    speaker_gender: SpeakerGender = "male",
+    speaker_name: str = "",
 ) -> List[Dict[str, str]]:
     dcfg = dialog_cfg(cfg)
     min_before = int(dcfg.get("min_inbound_before_bot_link") or 2)
@@ -461,11 +694,13 @@ def build_messages(
         if msg.get("role") == "user":
             latest = str(msg.get("content") or "")
             break
-    # First reply / «цена/фото» — не форсить ссылку, даже при force_after.
-    wants_product = expects_product_fulfillment(latest) or our_replies <= 0
+    # Если думают, что мы сдаём/продаём из их поста — не форсим ссылку.
+    # Иначе можно давать оффер уже с 1-го AI-ответа (иначе «да/актуально» зависает в dialog).
+    wants_product = expects_product_fulfillment(latest)
     allow_link = (not offer_link_sent) and (not wants_product) and (
         inbound_count >= force_after
         or (inbound_count >= min_before and looks_interested(latest))
+        or (inbound_count >= 1 and our_replies >= 1 and looks_interested(latest))
     )
 
     topic = (lead.get("message_text") or "")[:240]
@@ -473,9 +708,12 @@ def build_messages(
     msg_type = lead.get("message_type") or ""
     chat = lead.get("chat_title") or ""
     name = lead.get("sender_name") or lead.get("sender_username") or ""
+    gender_label = "женский" if speaker_gender == "female" else "мужской"
+    persona = f" имя_спикера={speaker_name};" if speaker_name else ""
 
     context = (
         f"Карточка лида: имя={name}; тип={msg_type}; ниши={niches}; чат={chat}.\n"
+        f"Спикер аккаунта:{persona} род={gender_label}.\n"
         f"Оригинальный пост/запрос: {topic}\n"
         f"Оффер-трек: {offer['track']} ({offer['label']}) url={offer['url']}.\n"
         f"Статус прогрева: inbound={inbound_count}, our_replies={our_replies}, "
@@ -484,7 +722,12 @@ def build_messages(
     )
 
     messages: List[Dict[str, str]] = [
-        {"role": "system", "content": build_system_prompt(cfg, offer)},
+        {
+            "role": "system",
+            "content": build_system_prompt(
+                cfg, offer, speaker_gender=speaker_gender
+            ),
+        },
         {"role": "system", "content": context},
     ]
     hist_limit = int(dcfg.get("history_limit") or 16)
@@ -589,12 +832,27 @@ async def generate_reply(
     our_replies: int,
     bot_link_sent: bool = False,
     offer_link_sent: Optional[bool] = None,
+    speaker_gender: Optional[SpeakerGender] = None,
+    speaker_account: Optional[Dict[str, Any]] = None,
+    speaker_session: Optional[str] = None,
+    speaker_name: str = "",
 ) -> Tuple[str, Dict[str, Any]]:
     """Return (text, meta). Claude first (Narrative/Threads voice), OpenAI fallback."""
     _load_llm_env()
     dcfg = dialog_cfg(cfg)
     offer = resolve_offer(cfg, lead)
     link_sent = bool(offer_link_sent) if offer_link_sent is not None else bool(bot_link_sent)
+    gender = resolve_speaker_gender(
+        cfg,
+        account=speaker_account,
+        session_name=speaker_session,
+        explicit=speaker_gender,
+    )
+    display_name = (
+        speaker_name
+        or str((speaker_account or {}).get("nickname") or "").strip()
+        or str((speaker_account or {}).get("tg_first_name") or "").strip()
+    )
 
     provider = str(dcfg.get("provider") or os.getenv("OUTREACH_LLM") or "claude").lower()
     max_tokens = int(dcfg.get("max_tokens") or 220)
@@ -609,6 +867,8 @@ async def generate_reply(
         our_replies=our_replies,
         offer_link_sent=link_sent,
         offer=offer,
+        speaker_gender=gender,
+        speaker_name=display_name,
     )
 
     raw = ""
@@ -627,7 +887,7 @@ async def generate_reply(
             dcfg.get("model")
             or os.getenv("OUTREACH_CLAUDE_MODEL")
             or os.getenv("CLAUDE_MODEL")
-            or "claude-sonnet-4-5-20250929"
+            or "claude-sonnet-5-5"
         )
         if claude_key:
             try:
@@ -694,21 +954,27 @@ async def generate_reply(
         if msg.get("role") == "user":
             latest_user = str(msg.get("content") or "")
             break
-    wants_product = expects_product_fulfillment(latest_user) or our_replies <= 0
+    wants_product = expects_product_fulfillment(latest_user)
     should_link = (not link_sent) and (not wants_product) and (
         inbound_count >= force_after
         or (inbound_count >= min_before and looks_interested(latest_user))
+        or (inbound_count >= 1 and our_replies >= 1 and looks_interested(latest_user))
     )
 
+    tokens = gender_copy_tokens(gender)
     if contains_link and not link_sent and (
         inbound_count < min_before or wants_product
     ):
         text = strip_offer_links(text, offer, cfg)
         if not text:
             text = (
-                "Понял. Подскажите даты и куда больше тянет — сориентирую точнее."
+                f"{tokens['Understood']}. Подскажите даты и куда больше тянет — "
+                "сориентирую точнее."
                 if offer["track"] == "jayshambo"
-                else "Понял. А какой город или ниша сейчас важнее? Могу порекомендовать, где таких обычно находят."
+                else (
+                    f"{tokens['Understood']}. А какой город или ниша сейчас важнее? "
+                    "Могу порекомендовать, где таких обычно находят."
+                )
             )
         contains_link = False
 
@@ -737,5 +1003,7 @@ async def generate_reply(
         "offer_url": offer["url"],
         "inbound_count": inbound_count,
         "our_replies": our_replies,
+        "speaker_gender": gender,
+        "speaker_name": display_name or None,
     }
     return text, meta

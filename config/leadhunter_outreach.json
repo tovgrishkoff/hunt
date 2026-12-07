@@ -25,17 +25,46 @@
   "dialog": {
     "enabled": true,
     "provider": "claude",
-    "model": "claude-sonnet-4-5-20250929",
+    "model": "claude-sonnet-5-5",
     "openai_model": "gpt-4o-mini",
     "temperature": 0.75,
-    "max_tokens": 220,
+    "max_tokens": 1024,
     "max_length": 420,
     "voice": "threads_narrative",
+    "default_speaker_gender": "male",
+    "speaker_gender_by_account": {
+      "promotion_amy_acosta": "female",
+      "promotion_anna_wiggins": "female",
+      "promotion_clara_smith": "female",
+      "promotion_deborah_clark": "female",
+      "promotion_hannah_mann": "female",
+      "promotion_jessica_oconnor": "female",
+      "promotion_kayle_spears": "female",
+      "promotion_lauren_green": "female",
+      "promotion_rhona_cole": "female",
+      "promotion_sabrina_morgan": "female",
+      "promotion_suzan_thompson": "female",
+      "promotion_suzzane_pearson": "female",
+      "promotion_veronica_us": "female"
+    },
     "history_limit": 16,
     "max_ai_replies_per_dialog": 8,
     "min_inbound_before_bot_link": 2,
-    "force_bot_link_after_inbound": 4,
-    "max_dialogs_per_run": 6,
+    "force_bot_link_after_inbound": 2,
+    "max_dialogs_per_run": 8,
+    "soft_offer_nudge": {
+      "enabled": true,
+      "note": "Один мягкий дожим со ссылкой, если ответили без оффера и человек замолчал. Антифлуд: редко, мало, только свежие диалоги.",
+      "max_per_dialog": 1,
+      "max_per_run": 2,
+      "max_per_day_per_account": 1,
+      "min_hours_since_outbound": 48,
+      "max_days_since_first_touch": 10,
+      "require_prior_inbound": true,
+      "require_stage": "dialog",
+      "extra_delay_min_sec": 90,
+      "extra_delay_max_sec": 180
+    },
     "jayshambo_for_tourism_search": true,
     "tourism_niche_keywords": [
       "туризм",
@@ -199,18 +228,35 @@
       "moderator",
       "informant",
       "keeper",
-      "hunter"
+      "hunter",
+      "notify",
+      "assistant",
+      "autopilot",
+      "autorespond"
+    ],
+    "deny_username_suffixes": [
+      "bot",
+      "_bot",
+      "robot"
     ],
     "min_text_chars": 25,
     "max_text_chars": 500,
     "skip_if_no_niches_when_present": false,
     "require_enriched": true
   },
+  "anti_bot": {
+    "enabled": true,
+    "skip_telegram_bot_flag": true,
+    "skip_bot_inbound_patterns": true,
+    "skip_via_bot_messages": true,
+    "close_dialog_on_detect": true,
+    "note": "Не ведём ЛС-дискуссию с другими ботами: User.bot, username *bot, шаблоны автоответа."
+  },
   "copy": {
     "first_touch_search": [
       {
         "id": "search_still_open",
-        "text": "Привет{name_part}! Увидел в чате, что ищете {topic}. Ещё актуально?"
+        "text": "Привет{name_part}! {saw} в чате, что ищете {topic}. Ещё актуально?"
       },
       {
         "id": "search_asked_short",
@@ -228,7 +274,7 @@
     "first_touch_offer": [
       {
         "id": "offer_still_open",
-        "text": "Привет{name_part}! Увидел в чате предложение про {topic}. Ещё актуально?"
+        "text": "Привет{name_part}! {saw} в чате предложение про {topic}. Ещё актуально?"
       },
       {
         "id": "offer_who_short",
@@ -242,7 +288,7 @@
     "first_touch": [
       {
         "id": "fallback_short",
-        "text": "Привет{name_part}! Увидел в чате сообщение про {topic}. Ещё актуально?"
+        "text": "Привет{name_part}! {saw} в чате сообщение про {topic}. Ещё актуально?"
       }
     ],
     "followup_after_reply": [

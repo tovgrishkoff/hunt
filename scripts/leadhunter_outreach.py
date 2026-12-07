@@ -66,9 +66,11 @@ sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 from leadhunter_dialog_ai import (  # noqa: E402
     dialog_cfg,
     fallback_soft_pitch,
+    gender_copy_tokens,
     generate_reply,
     is_opt_out,
     resolve_offer,
+    resolve_speaker_gender,
 )
 
 logging.basicConfig(
@@ -77,7 +79,15 @@ logging.basicConfig(
 )
 logger = logging.getLogger("leadhunter_outreach")
 
-TERMINAL_DIALOG_STAGES = {"won", "opt_out", "closed", "privacy", "dead_peer", "error_stop"}
+TERMINAL_DIALOG_STAGES = {
+    "won",
+    "opt_out",
+    "closed",
+    "privacy",
+    "dead_peer",
+    "error_stop",
+    "peer_is_bot",
+}
 ACTIVE_DIALOG_STAGES = {
     None,
     "first_touch",
@@ -85,6 +95,111 @@ ACTIVE_DIALOG_STAGES = {
     "soft_offer",
     "followup_sent",
 }
+
+# Автоответы / меню других ботов в ЛС — не продолжаем диалог.
+BOT_INBOUND_RE = re.compile(
+    r"("
+    r"я\s+(?:бот|robot)|i(?:'m|\s+am)\s+a\s+bot|this\s+is\s+(?:a\s+)?bot|"
+    r"botfather|/start\b|нажмите\s+/start|press\s+/start|отправьте\s+/start|"
+    r"выберите\s+(?:пункт|команду|действие|из\s+меню)|choose\s+(?:an?\s+)?option|"
+    r"главное\s+меню|main\s+menu|inline\s+режим|inline\s+mode|"
+    r"автоответ|automatic(?:ally)?\s+reply|autoresponder|"
+    r"unsupported\s+(?:message|command)|команда\s+не\s+найдена|"
+    r"для\s+начала\s+(?:работы\s+)?нажмите|welcome\s+to\s+.{0,40}bot|"
+    r"🤖"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _nudge_cfg(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    return dict((dialog_cfg(cfg).get("soft_offer_nudge") or {}))
+
+
+def _daily_nudge_count(state: Dict[str, Any], session: str) -> int:
+    day = _day_key()
+    return int((((state.get("daily_nudges") or {}).get(day) or {}).get(session) or 0))
+
+
+def _bump_daily_nudge(state: Dict[str, Any], session: str) -> None:
+    day = _day_key()
+    bucket = state.setdefault("daily_nudges", {}).setdefault(day, {})
+    bucket[session] = int(bucket.get(session) or 0) + 1
+
+
+def _soft_offer_nudge_text(cfg: Dict[str, Any], lead: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    """One gentle closing pitch — short, no pressure, one link."""
+    offer = resolve_offer(cfg, lead)
+    if offer["track"] == "jayshambo":
+        text = (
+            "Если тема ещё жива — вот программа под такой запрос: "
+            f"{offer['url']}\n"
+            "Если уже не нужно — просто не отвечай, больше не напомню."
+        )
+    else:
+        text = (
+            "Если ещё ловите такие заявки — можно не сидеть во всех чатах вручную: "
+            f"{offer['url']}\n"
+            "Если не актуально — ок, больше не напишу."
+        )
+    meta = {
+        "contains_bot_link": True,
+        "contains_offer_link": True,
+        "offer_track": offer["track"],
+        "offer_url": offer["url"],
+        "nudge": True,
+        "template": "soft_offer_nudge",
+    }
+    return text, meta
+
+
+def _nudge_eligible(
+    cfg: Dict[str, Any],
+    state: Dict[str, Any],
+    row: Dict[str, Any],
+    *,
+    nudges_this_run: int,
+) -> bool:
+    ncfg = _nudge_cfg(cfg)
+    if not ncfg.get("enabled", False):
+        return False
+    if nudges_this_run >= int(ncfg.get("max_per_run") or 2):
+        return False
+    if str(row.get("stage") or "") != str(ncfg.get("require_stage") or "dialog"):
+        return False
+    if row.get("offer_link_sent") or row.get("bot_link_sent"):
+        return False
+    if int(row.get("offer_nudge_count") or 0) >= int(ncfg.get("max_per_dialog") or 1):
+        return False
+    if int(row.get("dialog_replies") or 0) < 1:
+        return False
+    if ncfg.get("require_prior_inbound", True) and not row.get("last_inbound_at"):
+        return False
+    lead = dict(row.get("lead") or {})
+    uname = lead.get("sender_username")
+    if not uname:
+        key = str(row.get("contact_key") or "")
+        if key.startswith("user:"):
+            uname = key.split(":", 1)[1]
+    if _username_looks_like_bot(cfg, uname):
+        return False
+
+    writer = str(row.get("writer") or "")
+    if not writer or _is_account_paused(state, writer):
+        return False
+    if _daily_nudge_count(state, writer) >= int(ncfg.get("max_per_day_per_account") or 1):
+        return False
+
+    first_touch_at = _parse_ts(row.get("at"))
+    last_out = _parse_ts(row.get("last_outbound_at") or row.get("followup_sent_at"))
+    now = _now()
+    max_days = float(ncfg.get("max_days_since_first_touch") or 10)
+    min_hours = float(ncfg.get("min_hours_since_outbound") or 48)
+    if not first_touch_at or (now - first_touch_at).total_seconds() > max_days * 86400:
+        return False
+    if not last_out or (now - last_out).total_seconds() < min_hours * 3600:
+        return False
+    return True
 
 
 def _now() -> datetime:
@@ -414,19 +529,24 @@ def _maybe_restore_expired_demotions(
 
     for session in sorted(set(candidates)):
         if session not in writers:
-            # Permanent join-only / не writer — только state cleanup.
+            # Не writer — только state cleanup, join_accounts не трогаем.
             if session in demoted:
                 demoted.pop(session, None)
                 state_dirty = True
             continue
-        if _promote_writer_from_join(cfg, session):
+        was_demoted = session in demoted
+        left_join = _promote_writer_from_join(cfg, session)
+        if left_join:
             configs_changed = True
-        if session in demoted:
+        if was_demoted:
             demoted.pop(session, None)
             state_dirty = True
         if session in paused:
             paused.pop(session, None)
             state_dirty = True
+        # Логируем restore только если реально вытащили из join или demoted.
+        if not (was_demoted or left_join):
+            continue
         restored.append(session)
         logger.warning(
             "AUTO-RESTORE: %s back in writers after PeerFlood pause expired",
@@ -818,7 +938,13 @@ def _questions_for_lead(lead: Dict[str, Any]) -> Tuple[str, str]:
     return ("что важнее всего сейчас", "в какие сроки нужно решение")
 
 
-def _format_copy(template: str, cfg: Dict[str, Any], lead: Dict[str, Any]) -> str:
+def _format_copy(
+    template: str,
+    cfg: Dict[str, Any],
+    lead: Dict[str, Any],
+    *,
+    speaker_gender: str = "male",
+) -> str:
     name = _first_name(lead.get("sender_name"))
     # Avoid awkward "Привет, IV!" from brand/agency names
     if name and (len(name) <= 2 or name.isupper() or name.lower() in {"iv", "vj", "ok", "hi"}):
@@ -827,6 +953,7 @@ def _format_copy(template: str, cfg: Dict[str, Any], lead: Dict[str, Any]) -> st
     chat = lead.get("chat_title") or ""
     chat_part = f" в «{chat}»" if chat else ""
     q1, q2 = _questions_for_lead(lead)
+    gender = resolve_speaker_gender(cfg, explicit=speaker_gender)
     values = {
         "name_part": name_part,
         "chat_part": chat_part,
@@ -838,6 +965,7 @@ def _format_copy(template: str, cfg: Dict[str, Any], lead: Dict[str, Any]) -> st
         "niches": ", ".join(lead.get("niches") or []) or "ваша тема",
         "имя": name,
         "name": name,
+        **gender_copy_tokens(gender),
     }
     body = str(template)
     # Support literal {имя} without breaking str.format.
@@ -851,12 +979,25 @@ def _first_touch_stage(lead: Dict[str, Any]) -> str:
     return "first_touch_offer" if _is_offer(lead) else "first_touch_search"
 
 
+def _writer_gender(
+    cfg: Dict[str, Any],
+    accounts: Dict[str, Dict[str, Any]],
+    writer: str,
+) -> str:
+    return resolve_speaker_gender(
+        cfg,
+        account=accounts.get(writer),
+        session_name=writer,
+    )
+
+
 def render_dm(
     cfg: Dict[str, Any],
     lead: Dict[str, Any],
     variant_id: Optional[str] = None,
     *,
     stage: str = "first_touch",
+    speaker_gender: str = "male",
 ) -> Tuple[str, str]:
     copy_cfg = cfg.get("copy") or {}
     if stage == "first_touch":
@@ -868,7 +1009,12 @@ def render_dm(
         variant = next((v for v in variants if v.get("id") == variant_id), variants[0])
     else:
         variant = random.choice(variants)
-    body = _format_copy(str(variant["text"]), cfg, lead)
+    body = _format_copy(
+        str(variant["text"]),
+        cfg,
+        lead,
+        speaker_gender=speaker_gender,
+    )
     # First touch must not pitch the bot link.
     if stage.startswith("first_touch"):
         bot_url = str(cfg.get("bot_url") or "")
@@ -924,11 +1070,73 @@ def _pause_account(state: Dict[str, Any], session: str, hours: float, reason: st
     }
 
 
+def _anti_bot_cfg(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    return dict(cfg.get("anti_bot") or {})
+
+
+def _username_looks_like_bot(cfg: Dict[str, Any], username: Optional[str]) -> bool:
+    uname = (username or "").strip().lstrip("@").lower()
+    if not uname:
+        return False
+    filters = cfg.get("filters") or {}
+    for bad in filters.get("deny_username_substrings") or []:
+        if bad and bad.lower() in uname:
+            return True
+    for suf in filters.get("deny_username_suffixes") or ["bot", "_bot"]:
+        s = str(suf).lower()
+        if s and uname.endswith(s):
+            return True
+    # Telegram convention: public bots end with "bot".
+    if uname.endswith("bot"):
+        return True
+    return False
+
+
+def _entity_is_bot(cfg: Dict[str, Any], entity: Any) -> bool:
+    anti = _anti_bot_cfg(cfg)
+    if anti.get("enabled", True) is False:
+        return False
+    if anti.get("skip_telegram_bot_flag", True) and isinstance(entity, User):
+        if bool(getattr(entity, "bot", False)):
+            return True
+    uname = getattr(entity, "username", None) if entity is not None else None
+    if _username_looks_like_bot(cfg, uname):
+        return True
+    return False
+
+
+def _inbound_looks_like_bot(
+    cfg: Dict[str, Any], text: str, msg: Optional[Any] = None
+) -> bool:
+    anti = _anti_bot_cfg(cfg)
+    if anti.get("enabled", True) is False:
+        return False
+    if anti.get("skip_via_bot_messages", True) and msg is not None:
+        if getattr(msg, "via_bot_id", None):
+            return True
+        # Some clients mark service/bot replies oddly; sender bot flag if present.
+        sender = getattr(msg, "sender", None)
+        if sender is not None and bool(getattr(sender, "bot", False)):
+            return True
+    if anti.get("skip_bot_inbound_patterns", True) and BOT_INBOUND_RE.search(text or ""):
+        return True
+    return False
+
+
+def _mark_peer_is_bot(row: Dict[str, Any], *, reason: str) -> None:
+    row["stage"] = "peer_is_bot"
+    row["closed_reason"] = reason
+    row["peer_is_bot_at"] = _now().isoformat()
+    row["followup_skipped"] = "peer_is_bot"
+
+
 def lead_passes_filters(cfg: Dict[str, Any], lead: Dict[str, Any]) -> Tuple[bool, str]:
     filters = cfg.get("filters") or {}
     if lead.get("manual"):
         if not (lead.get("sender_username") or lead.get("sender_id")):
             return False, "no_contact"
+        if _username_looks_like_bot(cfg, lead.get("sender_username")):
+            return False, "peer_is_bot"
         return True, "ok"
     text = (lead.get("message_text") or "").strip()
     if len(text) < int(filters.get("min_text_chars") or 25):
@@ -937,6 +1145,8 @@ def lead_passes_filters(cfg: Dict[str, Any], lead: Dict[str, Any]) -> Tuple[bool
         return False, "text_too_long"
 
     uname = (lead.get("sender_username") or "").strip().lstrip("@").lower()
+    if _username_looks_like_bot(cfg, uname):
+        return False, "peer_is_bot"
     for bad in filters.get("deny_username_substrings") or []:
         if uname and bad.lower() in uname:
             return False, f"denied_username:{bad}"
@@ -1177,7 +1387,8 @@ def plan_batch(cfg: Dict[str, Any], state: Dict[str, Any], limit: int) -> List[D
         if not chosen:
             break
 
-        variant_id, text = render_dm(cfg, lead)
+        writer_gender = _writer_gender(cfg, accounts, chosen)
+        variant_id, text = render_dm(cfg, lead, speaker_gender=writer_gender)
         plan = {
             "lead_id": item["lead_id"],
             "writer": chosen,
@@ -1185,6 +1396,7 @@ def plan_batch(cfg: Dict[str, Any], state: Dict[str, Any], limit: int) -> List[D
             "variant_id": variant_id,
             "text": text,
             "lead": lead,
+            "speaker_gender": writer_gender,
         }
         item["status"] = "planned"
         item["writer"] = chosen
@@ -1358,7 +1570,21 @@ async def _send_one(
             _pause_account(state, writer, 24, "not authorized")
             return "not_authorized"
         entity = await _resolve_peer(client, lead)
-        if isinstance(entity, User) and getattr(entity, "bot", False):
+        if _entity_is_bot(cfg, entity) or _username_looks_like_bot(
+            cfg, lead.get("sender_username")
+        ):
+            for item in state.get("queue") or []:
+                if item.get("lead_id") == lead_id:
+                    item["status"] = "skipped"
+                    item["skip_reason"] = "peer_is_bot"
+                    break
+            state.setdefault("contacted", {})[plan["contact_key"]] = {
+                "at": _now().isoformat(),
+                "lead_id": lead_id,
+                "writer": writer,
+                "result": "peer_is_bot",
+            }
+            logger.info("skip peer_is_bot contact=%s", plan.get("contact_key"))
             return "peer_is_bot"
 
         # Refresh name from Telegram entity for {имя}
@@ -1366,7 +1592,12 @@ async def _send_one(
             lead["sender_name"] = entity.first_name
             # re-render with live name if template used placeholders
             try:
-                _, text = render_dm(cfg, lead, variant_id=plan.get("variant_id"))
+                _, text = render_dm(
+                    cfg,
+                    lead,
+                    variant_id=plan.get("variant_id"),
+                    speaker_gender=_writer_gender(cfg, accounts, writer),
+                )
             except Exception:
                 pass
 
@@ -1630,7 +1861,21 @@ async def cmd_followup_async(
         key=lambda x: str(x[1].get("last_inbound_at") or x[1].get("at") or ""),
         reverse=True,
     )
-    candidates = candidates[: max(1, run_cap)]
+    # Reply-first, but keep a tiny reserved window for soft nudges so they are not starved.
+    nudge_reserve = min(int((_nudge_cfg(cfg).get("max_per_run") or 2)), max(0, run_cap // 3))
+    reply_cap = max(1, run_cap - nudge_reserve)
+    primary = candidates[:reply_cap]
+    primary_ids = {lid for lid, _ in primary}
+    nudge_pool = [
+        (lid, row)
+        for lid, row in candidates
+        if lid not in primary_ids
+        and _nudge_eligible(cfg, state, row, nudges_this_run=0)
+    ]
+    nudge_pool.sort(
+        key=lambda x: str(x[1].get("last_outbound_at") or x[1].get("at") or ""),
+    )
+    candidates = primary + nudge_pool[:nudge_reserve]
     if not candidates:
         logger.info("followup/dialog: nothing pending")
         save_state(cfg, state)
@@ -1638,6 +1883,69 @@ async def cmd_followup_async(
 
     results: Dict[str, int] = {}
     processed = 0
+    nudges_this_run = 0
+    ncfg = _nudge_cfg(cfg)
+
+    async def _maybe_send_soft_nudge(
+        *,
+        client: TelegramClient,
+        entity: Any,
+        lead_id: str,
+        row: Dict[str, Any],
+        lead: Dict[str, Any],
+        writer: str,
+    ) -> bool:
+        """Return True if a soft nudge was sent (or dry-run counted)."""
+        nonlocal nudges_this_run, processed
+        if not _nudge_eligible(cfg, state, row, nudges_this_run=nudges_this_run):
+            return False
+        text, meta = _soft_offer_nudge_text(cfg, lead)
+        if not live:
+            logger.info(
+                "DRY-RUN soft_offer_nudge writer=%s lead=%s stage=%s",
+                writer,
+                lead_id[:12],
+                row.get("stage"),
+            )
+            results["nudge_dry_run"] = results.get("nudge_dry_run", 0) + 1
+            nudges_this_run += 1
+            return True
+
+        delay_lo = float(ncfg.get("extra_delay_min_sec") or 90)
+        delay_hi = float(ncfg.get("extra_delay_max_sec") or 180)
+        if delay_hi < delay_lo:
+            delay_hi = delay_lo
+        await asyncio.sleep(random.uniform(delay_lo, delay_hi))
+        await client.send_message(entity, text)
+
+        offer = resolve_offer(cfg, lead)
+        row["dialog_replies"] = int(row.get("dialog_replies") or 0) + 1
+        row["last_outbound_at"] = _now().isoformat()
+        row["last_outbound_text"] = text
+        row["last_ai_meta"] = meta
+        row["offer_link_sent"] = True
+        row["bot_link_sent"] = True
+        row["bot_link_sent_at"] = _now().isoformat()
+        row["offer_url"] = meta.get("offer_url") or offer["url"]
+        row["offer_track"] = offer["track"]
+        row["stage"] = "soft_offer"
+        row["offer_nudge_count"] = int(row.get("offer_nudge_count") or 0) + 1
+        row["offer_nudge_sent_at"] = _now().isoformat()
+        _bump_daily_nudge(state, writer)
+        nudges_this_run += 1
+        processed += 1
+        results["soft_offer_nudge"] = results.get("soft_offer_nudge", 0) + 1
+        results[f"soft_offer_{offer['track']}"] = (
+            results.get(f"soft_offer_{offer['track']}", 0) + 1
+        )
+        logger.info(
+            "soft_offer_nudge writer=%s lead=%s track=%s (gentle, 1x)",
+            writer,
+            lead_id[:12],
+            offer["track"],
+        )
+        return True
+
     for i, (lead_id, row) in enumerate(candidates):
         writer = str(row["writer"])
         lead = dict(row.get("lead") or {})
@@ -1648,11 +1956,12 @@ async def cmd_followup_async(
 
         if not live:
             logger.info(
-                "DRY-RUN dialog check writer=%s contact=%s stage=%s ai=%s",
+                "DRY-RUN dialog check writer=%s contact=%s stage=%s ai=%s nudge_ok=%s",
                 writer,
                 row.get("contact_key"),
                 row.get("stage"),
                 ai_enabled,
+                _nudge_eligible(cfg, state, row, nudges_this_run=nudges_this_run),
             )
             results["dry_run"] = results.get("dry_run", 0) + 1
             continue
@@ -1669,16 +1978,50 @@ async def cmd_followup_async(
                 continue
 
             entity = await _resolve_peer(client, lead, row.get("contact_key"))
+            peer_uname = lead.get("sender_username")
+            if not peer_uname:
+                ckey = str(row.get("contact_key") or "")
+                if ckey.startswith("user:"):
+                    peer_uname = ckey.split(":", 1)[1]
+            if _entity_is_bot(cfg, entity) or _username_looks_like_bot(cfg, peer_uname):
+                _mark_peer_is_bot(row, reason="telegram_bot_entity")
+                results["peer_is_bot"] = results.get("peer_is_bot", 0) + 1
+                logger.info(
+                    "close peer_is_bot writer=%s lead=%s contact=%s",
+                    writer,
+                    lead_id[:12],
+                    row.get("contact_key"),
+                )
+                continue
+
             history, raw_msgs = await _load_private_history(client, entity, limit=24)
             first_touch_at = _parse_ts(row.get("at"))
             inbound = _has_unanswered_inbound(raw_msgs, since=first_touch_at)
             if inbound is None:
+                if await _maybe_send_soft_nudge(
+                    client=client,
+                    entity=entity,
+                    lead_id=lead_id,
+                    row=row,
+                    lead=lead,
+                    writer=writer,
+                ):
+                    continue
                 results["waiting_reply"] = results.get("waiting_reply", 0) + 1
                 continue
 
             inbound_text = (inbound.message or "").strip()
             inbound_id = int(getattr(inbound, "id", 0) or 0)
             if inbound_id and inbound_id == int(row.get("last_answered_inbound_id") or 0):
+                if await _maybe_send_soft_nudge(
+                    client=client,
+                    entity=entity,
+                    lead_id=lead_id,
+                    row=row,
+                    lead=lead,
+                    writer=writer,
+                ):
+                    continue
                 results["waiting_reply"] = results.get("waiting_reply", 0) + 1
                 continue
 
@@ -1686,8 +2029,25 @@ async def cmd_followup_async(
             row["last_inbound_id"] = inbound_id
             row["last_inbound_text"] = inbound_text[:500]
 
+            if _inbound_looks_like_bot(cfg, inbound_text, inbound):
+                # Не спорим с чужим ботом в личке — тихо закрываем.
+                _mark_peer_is_bot(row, reason="bot_inbound_pattern")
+                row["last_answered_inbound_id"] = inbound_id
+                results["peer_is_bot"] = results.get("peer_is_bot", 0) + 1
+                logger.info(
+                    "close bot-like inbound writer=%s lead=%s text=%r",
+                    writer,
+                    lead_id[:12],
+                    inbound_text[:80],
+                )
+                continue
+
+            writer_gender = _writer_gender(cfg, accounts, writer)
+            gender_tokens = gender_copy_tokens(writer_gender)
             if is_opt_out(inbound_text):
-                bye = "Ок, понял, больше не пишу. Хорошего дня."
+                bye = (
+                    f"Ок, {gender_tokens['understood']}, больше не пишу. Хорошего дня."
+                )
                 await asyncio.sleep(random.uniform(2.5, 6.2))
                 await client.send_message(entity, bye)
                 row["stage"] = "opt_out"
@@ -1719,45 +2079,61 @@ async def cmd_followup_async(
                         our_replies=our_replies,
                         bot_link_sent=offer_link_sent,
                         offer_link_sent=offer_link_sent,
+                        speaker_account=accounts.get(writer),
+                        speaker_session=writer,
+                        speaker_gender=writer_gender,
                     )
                 except Exception as e:
                     logger.exception("AI reply failed lead=%s: %s", lead_id[:12], e)
                     results["ai_error"] = results.get("ai_error", 0) + 1
                     if inbound_count >= int(dcfg.get("min_inbound_before_bot_link") or 2):
-                        text = fallback_soft_pitch(cfg, lead)
+                        text = fallback_soft_pitch(
+                            cfg, lead, speaker_gender=writer_gender
+                        )
                         meta = {
                             "contains_bot_link": True,
                             "contains_offer_link": True,
                             "offer_track": offer["track"],
                             "fallback": True,
+                            "speaker_gender": writer_gender,
                         }
                     else:
                         text = (
-                            "Понял вас. Подскажите ещё одну деталь по запросу — "
-                            "сориентирую точнее."
+                            f"{gender_tokens['Understood']} вас. Подскажите ещё одну "
+                            "деталь по запросу — сориентирую точнее."
                         )
                         meta = {
                             "contains_bot_link": False,
                             "contains_offer_link": False,
                             "offer_track": offer["track"],
                             "fallback": True,
+                            "speaker_gender": writer_gender,
                         }
             else:
                 if offer["track"] == "jayshambo":
-                    text = fallback_soft_pitch(cfg, lead)
+                    text = fallback_soft_pitch(
+                        cfg, lead, speaker_gender=writer_gender
+                    )
                     meta = {
                         "contains_bot_link": True,
                         "contains_offer_link": True,
                         "offer_track": "jayshambo",
                         "template": True,
+                        "speaker_gender": writer_gender,
                     }
                 else:
-                    _, text = render_dm(cfg, lead, stage="followup_after_reply")
+                    _, text = render_dm(
+                        cfg,
+                        lead,
+                        stage="followup_after_reply",
+                        speaker_gender=writer_gender,
+                    )
                     meta = {
                         "contains_bot_link": True,
                         "contains_offer_link": True,
                         "offer_track": "leadhunter",
                         "template": True,
+                        "speaker_gender": writer_gender,
                     }
 
             await asyncio.sleep(random.uniform(2.5, 7.2))
@@ -1875,6 +2251,12 @@ def cmd_status(cfg: Dict[str, Any], state: Dict[str, Any]) -> int:
             and not _is_account_paused(state, str(v.get("writer")))
         ),
     )
+    print(
+        "soft_offer_nudge_ready:",
+        sum(1 for v in sent.values() if _nudge_eligible(cfg, state, v, nudges_this_run=0)),
+    )
+    print("soft_offer_nudge_cfg:", _nudge_cfg(cfg) or {})
+    print("daily_nudges:", (state.get("daily_nudges") or {}).get(_day_key()) or {})
     print("contacted_total:", len(state.get("contacted") or {}))
     print("daily:", (state.get("daily") or {}).get(_day_key()) or {})
     print("paused:", state.get("paused_accounts") or {})
