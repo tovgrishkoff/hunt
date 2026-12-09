@@ -18,10 +18,12 @@
   - паузы с полом min_delay_floor_sec
   - только в рабочие часы timezone
   - {имя} в тексте
-  - PeerFlood/ban: writer → join+сторис; пауза с backoff (12h → 24h → 48h → max 72h)
+  - PeerFlood/ban: writer → join+сторис; пауза с backoff (48h → … → max 7d)
+  - после успешного DM: MIX-ROTATION → join+сторис на rest_hours, потом снова в рассылку
+  - followup по диалогу можно оставить во время mix-rest (см. mix_rotation.allow_followup)
   - после until паузы: AUTO-RESTORE → убрать из join_accounts, снова в строй writers
   - повторный flood до снятия/сразу после → страйк++; успешный DM сбрасывает страйки
-  - текущий run стоп + короткий farm cool-down (~1ч)
+  - текущий run стоп + farm cool-down (recovery.halt_hours_on_complaint)
   - полный halt только если живых writers не осталось
 """
 
@@ -185,7 +187,7 @@ def _nudge_eligible(
         return False
 
     writer = str(row.get("writer") or "")
-    if not writer or _is_account_paused(state, writer):
+    if not writer or _blocks_followup(cfg, state, writer):
         return False
     if _daily_nudge_count(state, writer) >= int(ncfg.get("max_per_day_per_account") or 1):
         return False
@@ -299,6 +301,10 @@ def _recovery(cfg: Dict[str, Any]) -> Dict[str, Any]:
     return cfg.get("recovery") or {}
 
 
+def _mix_rotation_cfg(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    return dict(cfg.get("mix_rotation") or {})
+
+
 def _auto_resume_hours(cfg: Dict[str, Any]) -> float:
     return float(_recovery(cfg).get("auto_resume_hours") or 6)
 
@@ -385,6 +391,133 @@ def _restart_account_manager() -> None:
         logger.warning("account-manager restart failed: %s", e)
 
 
+def _put_writer_into_join_accounts(
+    cfg: Dict[str, Any],
+    session: str,
+    *,
+    reason: str,
+    hours: float,
+    touch_excluded: bool,
+) -> bool:
+    """Перевести session в join_accounts (+ optional excluded). True если конфиг меняли."""
+    changed = False
+    for path in _bali_accounts_config_paths(cfg):
+        if not path.exists():
+            continue
+        try:
+            data = _load_json(path)
+        except Exception as e:
+            logger.warning("join-park: cannot read %s: %s", path, e)
+            continue
+        path_changed = False
+        joins = [s for s in (data.get("join_accounts") or []) if s]
+        if session not in joins:
+            joins.append(session)
+            data["join_accounts"] = joins
+            path_changed = True
+        if touch_excluded:
+            excl = [s for s in (data.get("excluded_accounts") or []) if s]
+            if session not in excl:
+                excl.append(session)
+                data["excluded_accounts"] = excl
+                path_changed = True
+        # Marketer читает только allowed_accounts — убрать оттуда на всякий.
+        allowed = [s for s in (data.get("allowed_accounts") or []) if s and s != session]
+        if allowed != list(data.get("allowed_accounts") or []):
+            data["allowed_accounts"] = allowed
+            path_changed = True
+        if path_changed:
+            _save_json(path, data)
+            changed = True
+            logger.warning(
+                "Parked %s → join+stories in %s (%s, pause %.1fh)",
+                session,
+                path,
+                reason,
+                hours,
+            )
+    return changed
+
+
+def _mix_rest_hours(cfg: Dict[str, Any]) -> float:
+    mix = _mix_rotation_cfg(cfg)
+    base = float(mix.get("rest_hours_after_sent") or 24)
+    jmin = float(mix.get("jitter_hours_min") or 0)
+    jmax = float(mix.get("jitter_hours_max") or 0)
+    if jmax < jmin:
+        jmin, jmax = jmax, jmin
+    jitter = random.uniform(jmin, jmax) if jmax > 0 else 0.0
+    return max(1.0, base + jitter)
+
+
+def _is_mix_resting(state: Dict[str, Any], session: str) -> bool:
+    paused = (state.get("paused_accounts") or {}).get(session) or {}
+    reason = str(paused.get("reason") or "")
+    if reason.startswith("mix_rotation"):
+        return True
+    demoted = (state.get("demoted_to_join") or {}).get(session) or {}
+    return str(demoted.get("reason") or "") == "mix_rotation"
+
+
+def _blocks_followup(cfg: Dict[str, Any], state: Dict[str, Any], session: str) -> bool:
+    """True = writer нельзя использовать для followup/dialog."""
+    if not _is_account_paused(state, session):
+        return False
+    mix = _mix_rotation_cfg(cfg)
+    if bool(mix.get("allow_followup_while_resting", True)) and _is_mix_resting(
+        state, session
+    ):
+        return False
+    return True
+
+
+def _park_writer_mix_rotation(
+    cfg: Dict[str, Any],
+    state: Dict[str, Any],
+    session: Optional[str],
+) -> bool:
+    """После успешного DM: пауза новых ЛС + join/сторис, потом AUTO-RESTORE в рассылку."""
+    if not session:
+        return False
+    mix = _mix_rotation_cfg(cfg)
+    if not bool(mix.get("enabled", False)):
+        return False
+    # Не трогаем уже permanently paused / peer_flood pause длиннее mix-rest.
+    existing = (state.get("paused_accounts") or {}).get(session)
+    if isinstance(existing, dict) and existing.get("permanent"):
+        return False
+    hours = _mix_rest_hours(cfg)
+    reason = f"mix_rotation ({hours:.1f}h rest after sent)"
+    _pause_account(state, session, hours, reason)
+    until = _now() + timedelta(hours=hours)
+    state.setdefault("demoted_to_join", {})[session] = {
+        "at": _now().isoformat(),
+        "until": until.isoformat(),
+        "reason": "mix_rotation",
+        "mode": "join_stories",
+        "strike": 0,
+        "pause_hours": hours,
+    }
+    logger.info(
+        "MIX-ROTATION: %s → join+stories for %.1fh (no new DMs; followup=%s)",
+        session,
+        hours,
+        "allowed" if bool(mix.get("allow_followup_while_resting", True)) else "blocked",
+    )
+    if not bool(mix.get("put_in_join_accounts", True)):
+        return True
+    changed = _put_writer_into_join_accounts(
+        cfg,
+        session,
+        reason="mix_rotation",
+        hours=hours,
+        touch_excluded=bool(mix.get("touch_excluded_accounts", False)),
+    )
+    if changed and bool(_recovery(cfg).get("restart_account_manager_on_demote", True)):
+        _restart_account_manager()
+    return True
+
+
 def _demote_writer_to_join(
     cfg: Dict[str, Any],
     state: Dict[str, Any],
@@ -421,41 +554,13 @@ def _demote_writer_to_join(
     if not bool(_recovery(cfg).get("demote_to_join_on_complaint", True)):
         return
 
-    changed = False
-    for path in _bali_accounts_config_paths(cfg):
-        if not path.exists():
-            continue
-        try:
-            data = _load_json(path)
-        except Exception as e:
-            logger.warning("demote: cannot read %s: %s", path, e)
-            continue
-        path_changed = False
-        joins = [s for s in (data.get("join_accounts") or []) if s]
-        if session not in joins:
-            joins.append(session)
-            data["join_accounts"] = joins
-            path_changed = True
-        excl = [s for s in (data.get("excluded_accounts") or []) if s]
-        if session not in excl:
-            excl.append(session)
-            data["excluded_accounts"] = excl
-            path_changed = True
-        # Marketer читает только allowed_accounts — убрать оттуда на всякий.
-        allowed = [s for s in (data.get("allowed_accounts") or []) if s and s != session]
-        if allowed != list(data.get("allowed_accounts") or []):
-            data["allowed_accounts"] = allowed
-            path_changed = True
-        if path_changed:
-            _save_json(path, data)
-            changed = True
-            logger.warning(
-                "Demoted %s → join+stories in %s (%s, pause %.1fh)",
-                session,
-                path,
-                reason,
-                hours,
-            )
+    changed = _put_writer_into_join_accounts(
+        cfg,
+        session,
+        reason=reason,
+        hours=hours,
+        touch_excluded=True,
+    )
     if changed and bool(_recovery(cfg).get("restart_account_manager_on_demote", True)):
         _restart_account_manager()
 
@@ -535,6 +640,12 @@ def _maybe_restore_expired_demotions(
                 state_dirty = True
             continue
         was_demoted = session in demoted
+        demote_row = demoted.get(session) if was_demoted else None
+        demote_reason = (
+            str(demote_row.get("reason") or "")
+            if isinstance(demote_row, dict)
+            else ""
+        )
         left_join = _promote_writer_from_join(cfg, session)
         if left_join:
             configs_changed = True
@@ -549,8 +660,9 @@ def _maybe_restore_expired_demotions(
             continue
         restored.append(session)
         logger.warning(
-            "AUTO-RESTORE: %s back in writers after PeerFlood pause expired",
+            "AUTO-RESTORE: %s back in writers after %s pause expired",
             session,
+            demote_reason or "writer",
         )
 
     if state_dirty or restored:
@@ -597,6 +709,7 @@ def _note_send_result(
         state["consecutive_complaints"] = 0
         if result == "sent":
             _clear_peer_flood_strike(state, writer)
+            _park_writer_mix_rotation(cfg, state, writer)
         return False
 
     if not _is_complaint_result(result):
@@ -1849,7 +1962,7 @@ async def cmd_followup_async(
             continue
         if not row.get("writer") or not row.get("lead"):
             continue
-        if _is_account_paused(state, str(row["writer"])):
+        if _blocks_followup(cfg, state, str(row["writer"])):
             continue
         if int(row.get("dialog_replies") or 0) >= max_ai:
             row["stage"] = "closed"
@@ -2210,10 +2323,19 @@ def cmd_status(cfg: Dict[str, Any], state: Dict[str, Any]) -> int:
     print("send_halted:", state.get("send_halted"))
     print("consecutive_complaints:", state.get("consecutive_complaints") or 0)
     print("recovery:", _recovery(cfg))
+    print("mix_rotation:", _mix_rotation_cfg(cfg))
     print("restored_now:", restored)
     print("last_writers_restored:", state.get("last_writers_restored"))
     print("demoted_to_join:", state.get("demoted_to_join") or {})
     print("healthy_writers:", _healthy_writers(cfg, state))
+    print(
+        "mix_resting:",
+        [
+            w
+            for w in (cfg.get("writers") or [])
+            if _is_mix_resting(state, str(w)) and _is_account_paused(state, str(w))
+        ],
+    )
     print("last_auto_resume_at:", state.get("last_auto_resume_at"))
     print("day:", _day_key())
     print("work_hours_ok:", _within_work_hours(cfg))
@@ -2248,7 +2370,7 @@ def cmd_status(cfg: Dict[str, Any], state: Dict[str, Any]) -> int:
             if v.get("stage") in ACTIVE_DIALOG_STAGES
             and v.get("writer")
             and v.get("lead")
-            and not _is_account_paused(state, str(v.get("writer")))
+            and not _blocks_followup(cfg, state, str(v.get("writer")))
         ),
     )
     print(

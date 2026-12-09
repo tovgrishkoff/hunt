@@ -37,24 +37,20 @@
       "promotion_anna_wiggins": "female",
       "promotion_clara_smith": "female",
       "promotion_deborah_clark": "female",
-      "promotion_hannah_mann": "female",
       "promotion_jessica_oconnor": "female",
       "promotion_kayle_spears": "female",
-      "promotion_lauren_green": "female",
       "promotion_rhona_cole": "female",
-      "promotion_sabrina_morgan": "female",
       "promotion_suzan_thompson": "female",
-      "promotion_suzzane_pearson": "female",
       "promotion_veronica_us": "female"
     },
     "history_limit": 16,
     "max_ai_replies_per_dialog": 8,
-    "min_inbound_before_bot_link": 2,
-    "force_bot_link_after_inbound": 2,
+    "min_inbound_before_bot_link": 4,
+    "force_bot_link_after_inbound": 6,
     "max_dialogs_per_run": 8,
     "soft_offer_nudge": {
-      "enabled": true,
-      "note": "Один мягкий дожим со ссылкой, если ответили без оффера и человек замолчал. Антифлуд: редко, мало, только свежие диалоги.",
+      "enabled": false,
+      "note": "DISABLED 2026-12-09: link nudges burn accounts. Re-enable only after farm stabilizes.",
       "max_per_dialog": 1,
       "max_per_run": 2,
       "max_per_day_per_account": 1,
@@ -127,7 +123,8 @@
       "playstation",
       "кальян",
       "обмен валют"
-    ]
+    ],
+    "allow_early_link_on_interest": false
   },
   "recipients": {
     "sources": [
@@ -152,67 +149,65 @@
   },
   "recovery": {
     "auto_resume_hours": 6,
-    "halt_hours_on_complaint": 1,
+    "halt_hours_on_complaint": 6,
     "demote_to_join_on_complaint": true,
     "restart_account_manager_on_demote": true,
     "bali_accounts_config_path": "/home/tovgrishkoff/PIAR/telegram_promotion_system_bali/bali_accounts_config.json",
-    "note": "PeerFlood → pause THAT writer (12h→72h backoff) + demote to join+stories + short 1h farm cool-down. After until expires: AUTO-RESTORE removes writer from join_accounts and puts them back in rotation. Full halt only if zero healthy writers."
+    "note": "PeerFlood → pause writer 48h→7d backoff + demote join+stories. Farm cool-down 6h after complaint. Soft_offer/link nudges off."
+  },
+  "mix_rotation": {
+    "enabled": true,
+    "rest_hours_after_sent": 24,
+    "jitter_hours_min": 2,
+    "jitter_hours_max": 10,
+    "allow_followup_while_resting": true,
+    "put_in_join_accounts": true,
+    "touch_excluded_accounts": false,
+    "note": "After each successful first-touch DM: park writer into join+stories for ~24-34h, then AUTO-RESTORE back to mailing. New DMs blocked while resting; followup dialogs still allowed."
   },
   "writers": [
     "promotion_artem_knyazev",
     "promotion_daniil_birg",
     "promotion_shanon_armstrong",
     "promotion_tony_mack",
-    "promotion_sabrina_morgan",
     "promotion_jessica_oconnor",
-    "promotion_kevin_lopez",
-    "promotion_suzzane_pearson",
     "promotion_james_benjamin",
-    "promotion_hannah_mann",
     "promotion_anna_wiggins",
     "promotion_kevin_jimenez",
-    "promotion_lauren_green",
     "promotion_suzan_thompson",
     "promotion_luic_bruce",
     "promotion_Nicegram",
     "promotion_jason_osborne",
     "promotion_amy_acosta",
     "promotion_deborah_clark",
-    "promotion_rhona_cole",
-    "promotion_troy_jones"
+    "promotion_rhona_cole"
   ],
   "limits": {
-    "max_dm_per_day_per_account": 2,
+    "max_dm_per_day_per_account": 1,
     "per_account_max_dm": {
-      "promotion_artem_knyazev": 3,
-      "promotion_shanon_armstrong": 3,
+      "promotion_artem_knyazev": 1,
+      "promotion_shanon_armstrong": 1,
       "promotion_daniil_birg": 1,
       "promotion_tony_mack": 1,
-      "promotion_sabrina_morgan": 1,
       "promotion_jessica_oconnor": 1,
-      "promotion_kevin_lopez": 1,
-      "promotion_suzzane_pearson": 1,
       "promotion_james_benjamin": 1,
-      "promotion_hannah_mann": 1,
       "promotion_anna_wiggins": 1,
       "promotion_kevin_jimenez": 1,
-      "promotion_lauren_green": 1,
       "promotion_suzan_thompson": 1,
       "promotion_luic_bruce": 1,
       "promotion_Nicegram": 1,
       "promotion_jason_osborne": 1,
       "promotion_amy_acosta": 1,
       "promotion_deborah_clark": 1,
-      "promotion_rhona_cole": 1,
-      "promotion_troy_jones": 1
+      "promotion_rhona_cole": 1
     },
-    "max_dm_per_run": 4,
+    "max_dm_per_run": 2,
     "min_delay_between_dm_sec": 90,
     "max_delay_between_dm_sec": 180,
     "min_lead_age_minutes": 10,
     "max_lead_age_hours": 72,
-    "pause_hours_on_peer_flood": 12,
-    "pause_hours_on_peer_flood_max": 72,
+    "pause_hours_on_peer_flood": 48,
+    "pause_hours_on_peer_flood_max": 168,
     "pause_hours_on_privacy": 24,
     "stop_on_floodwait": true
   },
@@ -301,5 +296,6 @@
         "text": "И ещё момент. Если вы на стороне спроса или предложения и такие сообщения важны постоянно, вот сервис, который это автоматизирует, Lead Hunter {bot_url}. Могу подсказать с чего начать, без навязывания."
       }
     ]
-  }
+  },
+  "note": "2026-12-09: removed promotion_sabrina_morgan (Telegram deleted account). | 2026-12-09: removed promotion_suzzane_pearson (Telegram deleted account). | 2026-12-09: removed dead writers promotion_hannah_mann, promotion_kevin_lopez, promotion_lauren_green | 2026-12-09: removed duplicate promotion_troy_jones (keep promotion_Nicegram); soft_offer OFF; bot link after 4+ inbound / force@6; DM 1/day."
 }
