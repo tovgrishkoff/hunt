@@ -14,6 +14,8 @@
 Базовые правила:
   - получатели: monitoring и/или manual @username
   - не писать повторно тем, кому уже писали (окно months)
+  - send/followup: эксклюзивный flock в Python (/tmp/leadhunter_outreach_*.lock)
+  - перед send_message: claim контакта в state (in_flight), чтобы не слать два варианта одному
   - пропускать давно не заходивших
   - паузы с полом min_delay_floor_sec
   - только в рабочие часы timezone
@@ -31,6 +33,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import fcntl
 import json
 import logging
 import os
@@ -40,7 +44,7 @@ import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
@@ -850,6 +854,104 @@ def load_state(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
 def save_state(cfg: Dict[str, Any], state: Dict[str, Any]) -> None:
     _save_json(Path(cfg["state_path"]), state)
+
+
+def _outreach_lock_path(name: str) -> Path:
+    """Shared lock files for send/followup (cron shell + manual python)."""
+    safe = re.sub(r"[^a-z0-9_]+", "_", str(name).strip().lower()) or "run"
+    return Path(f"/tmp/leadhunter_outreach_{safe}.lock")
+
+
+@contextlib.contextmanager
+def outreach_run_lock(name: str) -> Iterator[bool]:
+    """Non-blocking exclusive lock so manual `send` cannot race cron.
+
+    Returns True if this process holds the lock, False if another run is active.
+    Lock lives in Python (not only the shell wrapper) because manual
+    `python … send --live` used to bypass flock and double-DM the same lead.
+    """
+    path = _outreach_lock_path(name)
+    fh = open(path, "a+", encoding="utf-8")
+    acquired = False
+    try:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except BlockingIOError:
+            logger.warning(
+                "skip %s: another outreach process holds %s",
+                name,
+                path,
+            )
+            yield False
+            return
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"pid={os.getpid()} at={_now().isoformat()} cmd={name}\n")
+        fh.flush()
+        yield True
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+        try:
+            fh.close()
+        except Exception:
+            pass
+
+
+def _release_contact_claim(
+    state: Dict[str, Any], contact_key: str, lead_id: str
+) -> None:
+    """Drop in-flight claim if send did not finish successfully."""
+    contacted = state.get("contacted") or {}
+    row = contacted.get(contact_key)
+    if not isinstance(row, dict):
+        return
+    if str(row.get("lead_id") or "") != str(lead_id):
+        return
+    if str(row.get("result") or "") != "in_flight":
+        return
+    contacted.pop(contact_key, None)
+
+
+def _claim_contact_before_send(
+    cfg: Dict[str, Any],
+    state: Dict[str, Any],
+    *,
+    contact_key: str,
+    lead_id: str,
+    writer: str,
+) -> bool:
+    """Persist contact claim before Telegram send to survive races/crashes.
+
+    Returns False if this contact was already contacted recently (unless this
+    process already holds an in_flight claim for the same lead).
+    """
+    if not contact_key:
+        return True
+    months = float((_rules(cfg).get("do_not_rewrite_months") or 6))
+    disk = load_state(cfg)
+    for source in (disk, state):
+        if not _contacted_recently(source, contact_key, months):
+            continue
+        prev = (source.get("contacted") or {}).get(contact_key) or {}
+        state.setdefault("contacted", {})[contact_key] = prev
+        same_inflight = (
+            str(prev.get("lead_id") or "") == str(lead_id)
+            and str(prev.get("result") or "") == "in_flight"
+        )
+        return same_inflight
+    state.setdefault("contacted", {})[contact_key] = {
+        "at": _now().isoformat(),
+        "lead_id": lead_id,
+        "writer": writer,
+        "result": "in_flight",
+    }
+    save_state(cfg, state)
+    return True
 
 
 def load_accounts(cfg: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
@@ -1724,9 +1826,34 @@ async def _send_one(
             logger.info("skip inactive >%sd: %s", inactive_days, plan.get("contact_key"))
             return "inactive"
 
+        contact_key = str(plan.get("contact_key") or "")
+        if not _claim_contact_before_send(
+            cfg,
+            state,
+            contact_key=contact_key,
+            lead_id=str(lead_id),
+            writer=writer,
+        ):
+            for item in state.get("queue") or []:
+                if item.get("lead_id") == lead_id:
+                    item["status"] = "skipped"
+                    item["skip_reason"] = "already_contacted"
+                    break
+            logger.warning(
+                "skip duplicate contact at send-time %s lead=%s",
+                contact_key,
+                lead_id,
+            )
+            return "duplicate_contact"
+
         # human-ish pause before send
         await asyncio.sleep(random.uniform(2.3, 6.8))
-        await client.send_message(entity, text)
+        try:
+            await client.send_message(entity, text)
+        except Exception:
+            _release_contact_claim(state, contact_key, str(lead_id))
+            save_state(cfg, state)
+            raise
 
         state.setdefault("sent", {})[lead_id] = {
             "at": _now().isoformat(),
@@ -1749,6 +1876,7 @@ async def _send_one(
             "at": _now().isoformat(),
             "lead_id": lead_id,
             "writer": writer,
+            "result": "sent",
         }
         _bump_daily(state, writer)
 
@@ -2420,11 +2548,19 @@ def main() -> int:
     if args.command == "status":
         return cmd_status(cfg, state)
     if args.command == "send":
-        return asyncio.run(cmd_send_async(cfg, state, limit=args.limit, live=args.live))
+        with outreach_run_lock("send") as got_lock:
+            if not got_lock:
+                return 0
+            return asyncio.run(
+                cmd_send_async(cfg, state, limit=args.limit, live=args.live)
+            )
     if args.command == "followup":
-        return asyncio.run(
-            cmd_followup_async(cfg, state, limit=args.limit, live=args.live)
-        )
+        with outreach_run_lock("followup") as got_lock:
+            if not got_lock:
+                return 0
+            return asyncio.run(
+                cmd_followup_async(cfg, state, limit=args.limit, live=args.live)
+            )
     return 1
 
 
