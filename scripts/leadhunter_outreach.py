@@ -1035,46 +1035,171 @@ def _is_offer(lead: Dict[str, Any]) -> bool:
     return False
 
 
+_LEAD_GREETING_RE = re.compile(
+    r"^(?:"
+    r"(?:hi|hey|hello)(?:\s+everyone)?|"
+    r"good\s+(?:morning|afternoon|evening)|"
+    r"всем\s+привет|"
+    r"привет(?:ик)?|"
+    r"здравствуйте|"
+    r"добр(?:ый|ое|ого)\s+(?:день|вечер|утро)(?:\s+всем)?|"
+    r"доброго\s+времени(?:\s*,?\s*суток)?|"
+    r"ребят(?:а)?|"
+    r"друзья"
+    r")"
+    r"(?:\s*[,!.…)]+\s*|\s+|$)",
+    re.I,
+)
+
+_PLACE_LOCATIVE.update(
+    {
+        "фукуок": "Фукуоке",
+        "фукуоке": "Фукуоке",
+        "нячанг": "Нячанге",
+        "нячанге": "Нячанге",
+        "пхукет": "Пхукете",
+        "пхукете": "Пхукете",
+        "самуи": "Самуи",
+        "ката ной": "Ката Ной",
+        "раваи": "Раваи",
+        "нуса дуа": "Нуса Дуа",
+        "гоа": "Гоа",
+    }
+)
+
+
 def _strip_lead_greetings(text: str) -> str:
-    """Drop Hello/Привет lines so topic is the real ask, not the greeting."""
+    """Drop a leading Hello/Привет, and keep the request that follows it."""
     t = (text or "").strip()
-    # Remove leading greeting lines (RU/EN), keep the rest.
+    for _ in range(4):
+        t = re.sub(r"^[\s)\].,!?:;\-]+", "", t)
+        nxt = _LEAD_GREETING_RE.sub("", t, count=1).strip(" \n\t,-)")
+        if nxt == t or not nxt:
+            break
+        t = nxt
+    return t.strip(" \n\t,-)")
+
+
+def _snip_topic(text: str, limit: int = 68) -> str:
+    """Cut a topic on a word boundary so the DM does not end mid-word."""
+    t = re.sub(r"\s+", " ", (text or "").strip(" \t\n,.;:-"))
+    t = t.replace("…", " ").replace("...", " ")
+    t = re.sub(r"\s+", " ", t).strip(" ,.;:-")
+    if len(t) <= limit:
+        cut = t
+    else:
+        cut = t[: limit + 1].rsplit(" ", 1)[0].strip(" ,.;:-") or t[:limit]
+    cut = re.sub(
+        r"(?:\s+(?:или|и|а|в|во|на|до|с|со|по|для|от|к|ко))+$",
+        "",
+        cut,
+        flags=re.I,
+    ).strip(" ,.;:-")
+    return cut or t[:limit]
+
+
+def _first_sentence(text: str) -> str:
+    """First sentence. Dots inside dates like 17.12 stay inside the sentence."""
+    t = re.sub(r"\s+", " ", (text or "").strip())
+    m = re.search(r"[!?]|(?<!\d)\.(?!\d)", t)
+    if not m:
+        return t.strip(" ,;-")
+    head = t[: m.start()].strip(" ,;-")
+    return head or t
+
+
+def _clean_ask_fillers(text: str) -> str:
+    t = (text or "").strip(" ,.;:-)")
     t = re.sub(
-        r"^(?:(?:"
-        r"hi|hey|hello(?:\s+everyone)?|good\s+(?:morning|afternoon|evening)|"
-        r"привет(?:ик)?|всем\s+привет|здравствуйте|добрый\s+(?:день|вечер|утро)"
-        r")[^\n]*)(?:\n+|[,!.\s]+)+",
+        r"^(?:пожалуйста|плиз|пжл|плз|please)[,\s]+",
         "",
         t,
         flags=re.I,
     )
-    return t.strip(" \n\t,-")
+    t = re.sub(r"[,\s]+(?:пожалуйста|плиз|пжл|плз|please)$", "", t, flags=re.I)
+    t = re.sub(
+        r"[,\s]+(?:никто не сда[её]т|напишите.*|пишите.*)$",
+        "",
+        t,
+        flags=re.I,
+    )
+    # «нужна квартира» → «квартиру», чтобы шаблон «ищете {topic}» читался по-русски.
+    t = re.sub(r"^квартира\b", "квартиру", t, flags=re.I)
+    t = re.sub(r"^комната\b", "комнату", t, flags=re.I)
+    t = re.sub(r"^вилла\b", "виллу", t, flags=re.I)
+    t = re.sub(r"^машина\b", "машину", t, flags=re.I)
+    return t.strip(" ,.;:-")
+
+
+def _clause_from(text: str, start: int = 0) -> str:
+    """Take a clause, but do not stop on dots inside dates like 29.12."""
+    rest = (text or "")[start:]
+    m = re.search(r"[!?\n]|(?<!\d)\.(?!\d)", rest)
+    return (rest[: m.start()] if m else rest).strip(" ,;-")
+
+
+def _unwrap_request(text: str) -> str:
+    """Peel question wrappers and leave the thing the person asked for."""
+    t = _first_sentence(text)
+    t = re.split(r",\s*а\s+то\s+", t, maxsplit=1, flags=re.I)[0]
+    for _ in range(3):
+        nxt = re.sub(
+            r"^(?:"
+            r"подскажите|посоветуйте|порекомендуйте|скажите|отзовитесь|"
+            r"может\s+кто(?:-то)?\s+знает|"
+            r"реально\s+ли|получится\s+ли|есть\s+ли|если\s+ли|"
+            r"есть\s+вариант"
+            r")[,\s]*",
+            "",
+            t,
+            flags=re.I,
+        ).strip(" ,;-")
+        nxt = _clean_ask_fillers(nxt)
+        if nxt == t:
+            break
+        t = nxt
+    t = re.sub(
+        r"^(?:за\s+)?\d+(?:[.,]\d+)?\s*(?:[-–]\s*\d+(?:[.,]\d+)?)?\s*(?:млн|тыс|usd|\$|฿)?\s*",
+        "",
+        t,
+        flags=re.I,
+    )
+    t = re.sub(r"^снять\s+", "", t, flags=re.I)
+    return _clean_ask_fillers(t)
+
+
+def _place_phrase(low: str) -> str:
+    m_place = re.search(
+        r"(dubai\s*marina|сесех|ченгу|чангу|кута|убуд|будук|переренан|сеими|"
+        r"бо\s*пхут|фукуок\w*|нячанг\w*|пхукет\w*|самуи|ката\s*ной|раваи|"
+        r"нуса\s*дуа|гоа|гили(?:\s*траванг\w*)?|хошимин\w*|паттай\w*|бангтао)",
+        low,
+    )
+    if not m_place:
+        return ""
+    raw_place = re.sub(r"\s+", " ", m_place.group(1))
+    if "dubai" in raw_place:
+        return " в Dubai Marina"
+    return f" в {_place_locative(raw_place)}"
 
 
 def _topic_from_lead(lead: Dict[str, Any]) -> str:
-    """Short human topic, not a pasted ad block."""
-    raw = _strip_lead_greetings((lead.get("message_text") or "").strip())
+    """Short concrete request for the first DM, not a greeting or a niche label."""
+    original = (lead.get("message_text") or "").strip()
+    raw = _strip_lead_greetings(original) or original
     # Drop markdown/noise so patterns see «автомобиль», not **автомобиль**.
     text = re.sub(r"[*_`~]+", " ", raw)
-    text = re.sub(r"[🏡🌴📍💵💰🔥✅•|🙏❤️]+", " ", text)
+    text = re.sub(r"[🏡🌴📍💵💰🔥✅•|🙏❤️🥺]+", " ", text)
+    text = re.sub(r"[:;=]-?[)(]+", " ", text)
     text = re.sub(r"\s+", " ", text).strip(" .,-")
     low = text.lower()
-
-    place = ""
-    m_place = re.search(
-        r"(dubai\s*marina|сесех|ченгу|чангу|кута|убуд|будук|переренан|сеими|бо\s*пхут)",
-        low,
-    )
-    if m_place:
-        raw_place = m_place.group(1)
-        if "dubai" in raw_place:
-            place = " в Dubai Marina"
-        else:
-            place = f" в {_place_locative(raw_place)}"
+    place = _place_phrase(low)
 
     # Pattern-based compact topics for common intents.
-    if re.search(r"ищу\s+сосед", low):
-        return f"соседку на виллу{place}"
+    if re.search(r"ищ\w*\s+сосед", low):
+        if re.search(r"соседк", low) and not re.search(r"сосед/", low):
+            return f"соседку на виллу{place}"
+        return f"соседа на виллу{place}" if "вилл" in low else f"соседа{place}"
     # «автомобиль» / «машину» — не полагаться на \b после корня (мешает «ь»).
     if re.search(r"(автомоб\w*|машин\w*|\bcar\b|\bauto\b|xenia|avanza|innova|xpander)", low) and re.search(
         r"need|ищу|нужн|арен|rent|сдам|for\s+\d", low
@@ -1095,42 +1220,124 @@ def _topic_from_lead(lead: Dict[str, Any]) -> str:
         elif "квартир" in low:
             kind = "квартиру"
         return f"{kind}{place} в аренду"
-    if re.search(r"банковск\w*\s+счет|открыть\s+счет", low):
+    if re.search(r"банковск\w*\s+сч[её]т|открыть\s+сч[её]т", low):
         return "как открыть банковский счёт по турвизе"
+    if re.search(r"визаран|visa[\s-]*run", low):
+        route = ""
+        m_route = re.search(
+            r"(?:по\s+)?маршрут[уа]?\s+([^.!?\n]{3,48})",
+            text,
+            flags=re.I,
+        )
+        if m_route:
+            route = " " + re.sub(r"\s+", " ", m_route.group(1)).strip(" .,;")
+        return _snip_topic(f"визаран{route}")
+    if re.search(r"камер\w*\s+хранен|luggage\s+storage|left\s+luggage", low):
+        return f"камеру хранения{place}"
+    if re.search(r"видеомонтаж|монтаж[её]р", low):
+        return "видеомонтажёра"
+    if re.search(r"ищу\s+друз", low):
+        return f"компанию{place}"
+    m_master = re.search(
+        r"мастер(?:а|ов)?\s+(?:по\s+)?([а-яёa-z][а-яёa-z\s-]{2,32})",
+        low,
+    )
+    if m_master and re.search(r"подскаж|посовет|порекоменд|ищу|нужн", low):
+        craft = _clean_ask_fillers(m_master.group(1))
+        craft = re.split(r"\s+и\s+", craft, maxsplit=1)[0].strip()
+        if craft:
+            return _snip_topic(f"мастера {craft}")
+    if re.search(
+        r"где\s+(?:лучше\s+)?(?:остановиться|пожить|снять|жить)|"
+        r"(?:реально\s+ли|есть\s+вариант|получится\s+ли).{0,40}снять\s+(?:квартир|жиль|дом)|"
+        r"снять\s+жиль",
+        low,
+    ) and not _is_offer(lead):
+        kind = "жильё"
+        if re.search(r"квартир", low):
+            kind = "квартиру"
+        elif re.search(r"комнат", low):
+            kind = "комнату"
+        elif re.search(r"\bдом", low):
+            kind = "дом"
+        dur = ""
+        m_dur = re.search(
+            r"на\s+(?:\d+\s*[-–]?\s*\d*\s*)?(?:ноч\w*|дн\w*|сут\w*|недел\w*|месяц\w*)",
+            low,
+        )
+        if m_dur:
+            dur = " " + m_dur.group(0)
+        stay_place = place
+        if not stay_place:
+            m_city = re.search(r"\bв\s+([A-ZА-ЯЁ][A-Za-zА-Яа-яёЁ\-]{2,})", text)
+            if m_city:
+                stay_place = " в " + m_city.group(1)
+        m_area = re.search(
+            r"район[еа]?\s+([а-яёa-z\-]+(?:\s+или\s+[а-яёa-z\-]+)?)",
+            low,
+        )
+        if m_area and not stay_place:
+            stay_place = " в районе " + m_area.group(1)
+        extra = " без тараканов" if "тарак" in low else ""
+        return _snip_topic(f"{kind}{dur}{stay_place}{extra}")
     if re.search(r"менеджер|сотрудник|в команду|на процент|sales|hiring|вакан", low) and re.search(
         r"ищу|ищем|нужн|требуется|looking for|need", low
     ):
         return "сотрудников / менеджеров"
-    if re.search(r"экскур|тур(а|ы|истов)?", low) and "виз" not in low:
-        return "экскурсии / локальные туры"
+    if (
+        re.search(r"(?:ищу|ищем|нужн|подскаж|посовет).{0,48}(?:экскурси|тур)\w*", low)
+        and "виз" not in low
+    ):
+        return f"экскурсию{place}"
 
-    niches = [str(n).strip() for n in (lead.get("niches") or []) if str(n).strip()]
     m = re.search(
-        r"((?:ищу|ищем|нужен|нужна|нужно|подскажите|looking for|i need|need)[^.!?]{0,60})",
+        r"(?:ищу|ищем|нужен|нужна|нужно|нужны|сниму|снимем|"
+        r"looking for|i need|\bneed\b)",
         text,
         flags=re.I,
     )
     if m:
-        phrase = m.group(1).strip(" ,;-")
+        phrase = _clause_from(text, m.start())
         # Drop leading «Нужен/Ищу» so templates like «Искали {topic}» read clean.
         phrase = re.sub(
-            r"^(?:ищу|ищем|нужен|нужна|нужно|looking for|i need|need)\s+",
+            r"^(?:ищу|ищем|нужен|нужна|нужно|нужны|сниму|снимем|"
+            r"looking for|i need|need)\s+",
             "",
             phrase,
             flags=re.I,
         ).strip(" ,;-")
+        phrase = _clean_ask_fillers(phrase)
+        # «для родителей квартиру» → «квартиру для родителей»
+        m_for = re.match(
+            r"^для\s+([^,]{2,40}?)\s+((?:квартир|комнат|жиль|дом|вилл)\w*)(.*)$",
+            phrase,
+            flags=re.I,
+        )
+        if m_for:
+            phrase = f"{m_for.group(2)} для {m_for.group(1)}{m_for.group(3)}"
+        # «на 2 недели жильё» → «жильё на 2 недели»
+        m_dur = re.match(
+            r"^(на\s+\d+\s+(?:недел\w*|дн\w*|месяц\w*|ноч\w*))\s+((?:квартир|комнат|жиль|дом|вилл)\w*)(.*)$",
+            phrase,
+            flags=re.I,
+        )
+        if m_dur:
+            phrase = f"{m_dur.group(2)} {m_dur.group(1)}{m_dur.group(3)}"
         pl = phrase.lower()
         if re.search(r"\bcar\b|машин|автомоб", pl):
             return f"аренду машины{place}"
         if re.search(r"bike|scooter|байк", pl):
             return f"аренду байка{place}"
-        return _snip(phrase or "ваш запрос", 70)
-    first = re.split(r"[.!?\n]", text)[0].strip()
-    first = re.sub(r"^(?:срочно!?\s*)", "", first, flags=re.I)
-    first = _snip(first, 60)
-    if niches and first:
-        return _snip(f"{niches[0].lower()}: {first}", 70)
-    return _snip(first or (niches[0] if niches else "ваш запрос"), 70)
+        if phrase:
+            return _snip_topic(phrase)
+
+    sentence = _unwrap_request(text)
+    if sentence:
+        return _snip_topic(sentence)
+    niches = [str(n).strip() for n in (lead.get("niches") or []) if str(n).strip()]
+    if niches:
+        return _snip_topic(niches[0])
+    return "ваш запрос"
 
 def _questions_for_lead(lead: Dict[str, Any]) -> Tuple[str, str]:
     niches = " ".join(str(n).lower() for n in (lead.get("niches") or []))
@@ -1138,19 +1345,42 @@ def _questions_for_lead(lead: Dict[str, Any]) -> Tuple[str, str]:
     blob = f"{niches} {text}"
     if re.search(r"банковск|счет|счёт|тур\s*виз", blob):
         return ("в каком городе сейчас", "нужен счет для себя или ещё для кого-то")
-    if any(k in blob for k in ("жил", "вилл", "квартир", "аренда", "rent", "сосед", "таунхаус")):
+    if re.search(r"визаран|visa[\s-]*run", blob):
+        return ("на какие даты", "уже есть подходящий рейс или пока смотрите варианты")
+    if re.search(r"камер\w*\s+хранен|luggage", blob):
+        return ("на сколько дней", "в каком районе удобнее забрать")
+    if re.search(r"маникюр|депиляц|мастер", blob):
+        return ("в каком районе", "на какой день")
+    if any(
+        k in blob
+        for k in (
+            "жил",
+            "вилл",
+            "квартир",
+            "аренда",
+            "rent",
+            "сосед",
+            "таунхаус",
+            "остановиться",
+            "снять",
+        )
+    ):
         if _is_offer(lead):
             return ("на долгий срок или short stay", "какой портрет жильца вам важнее")
         return ("на какой срок", "какой бюджет примерно")
     if any(k in blob for k in ("байк", "мото", "scooter", "nmax", "xmax")):
         return ("на сколько дней или месяцев", "какой бюджет в сутки")
-    if any(k in blob for k in ("работ", "вакан", "job", "ищу человека")):
+    if any(k in blob for k in ("монтаж", "фотограф", "видеограф", "дизайн")):
+        return ("к какому сроку", "какой бюджет примерно")
+    if re.search(r"ищ\w*\s+дом\s+для|в добрые руки|отда[её]м", blob):
+        return ("когда можно познакомиться", "есть ли уже опыт с животными")
+    if re.search(r"\b(?:работ\w*|вакан\w*|job|hiring)\b|ищу\s+человека", blob):
         return ("какой формат занятости", "какая ставка или бюджет")
     if any(k in blob for k in ("экскур", "ретрит")):
         return ("какие даты", "один или компанией")
     if _is_offer(lead):
         return ("кому нужен отклик в первую очередь", "что для вас важнее: скорость или точность")
-    return ("что важнее всего сейчас", "в какие сроки нужно решение")
+    return ("какие сроки", "что важно учесть")
 
 
 def _format_copy(
