@@ -8,8 +8,8 @@
   python3 scripts/leadhunter_outreach.py followup [--live] [--limit N]
   python3 scripts/leadhunter_outreach.py status
 
-Первый контакт: человеческий ответ на запрос, без ссылки на бота.
-После ответа человека: AI-диалог (followup) — живые ответы и мягкий прогрев к Lead Hunter.
+Первый контакт: конкретный запрос человека, без ссылки на бота.
+После ответа: сначала квалификация, сервис рекомендуем только если запрос подходит.
 
 Базовые правила:
   - получатели: monitoring и/или manual @username
@@ -71,12 +71,15 @@ load_dotenv(PROJECT_ROOT / ".env")
 sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 from leadhunter_dialog_ai import (  # noqa: E402
     dialog_cfg,
-    fallback_soft_pitch,
+    dialog_next_action,
     gender_copy_tokens,
     generate_reply,
+    is_closed_reply,
     is_opt_out,
     resolve_offer,
     resolve_speaker_gender,
+    scripted_dialog_reply,
+    text_contains_offer_link,
 )
 
 logging.basicConfig(
@@ -2467,6 +2470,20 @@ async def cmd_followup_async(
 
             history, raw_msgs = await _load_private_history(client, entity, limit=24)
             first_touch_at = _parse_ts(row.get("at"))
+            if first_touch_at:
+                history = []
+                for msg in reversed(raw_msgs):
+                    text_msg = (msg.message or "").strip()
+                    if not text_msg:
+                        continue
+                    if _msg_dt(msg) < first_touch_at - timedelta(seconds=3):
+                        continue
+                    history.append(
+                        {
+                            "role": "assistant" if bool(getattr(msg, "out", False)) else "user",
+                            "content": text_msg,
+                        }
+                    )
             inbound = _has_unanswered_inbound(raw_msgs, since=first_touch_at)
             if inbound is None:
                 if await _maybe_send_soft_nudge(
@@ -2515,19 +2532,35 @@ async def cmd_followup_async(
 
             writer_gender = _writer_gender(cfg, accounts, writer)
             gender_tokens = gender_copy_tokens(writer_gender)
-            if is_opt_out(inbound_text):
+            if is_opt_out(inbound_text) or is_closed_reply(inbound_text):
                 bye = (
                     f"Ок, {gender_tokens['understood']}, больше не пишу. Хорошего дня."
+                    if is_opt_out(inbound_text)
+                    else scripted_dialog_reply(
+                        cfg,
+                        lead=lead,
+                        history=history,
+                        offer=resolve_offer(cfg, lead),
+                        action="close",
+                        speaker_gender=writer_gender,
+                    )
                 )
                 await asyncio.sleep(random.uniform(2.5, 6.2))
                 await client.send_message(entity, bye)
-                row["stage"] = "opt_out"
+                row["stage"] = "opt_out" if is_opt_out(inbound_text) else "closed"
                 row["opt_out_at"] = _now().isoformat()
                 row["last_answered_inbound_id"] = inbound_id
                 row["dialog_replies"] = int(row.get("dialog_replies") or 0) + 1
-                results["opt_out"] = results.get("opt_out", 0) + 1
+                results["opt_out" if is_opt_out(inbound_text) else "closed"] = (
+                    results.get("opt_out" if is_opt_out(inbound_text) else "closed", 0) + 1
+                )
                 processed += 1
-                logger.info("opt-out writer=%s lead=%s", writer, lead_id[:12])
+                logger.info(
+                    "close reply writer=%s lead=%s opt_out=%s",
+                    writer,
+                    lead_id[:12],
+                    is_opt_out(inbound_text),
+                )
                 continue
 
             inbound_count = sum(1 for m in history if m.get("role") == "user")
@@ -2538,9 +2571,22 @@ async def cmd_followup_async(
                 str(row.get("stage")) in {"soft_offer", "followup_sent"}
             )
 
+            action = dialog_next_action(
+                lead=lead,
+                history=history,
+                offer=offer,
+                offer_link_sent=offer_link_sent,
+            )
             text = ""
-            meta: Dict[str, Any] = {}
-            if ai_enabled:
+            meta = {
+                "contains_bot_link": False,
+                "contains_offer_link": False,
+                "offer_track": offer["track"],
+                "offer_url": offer["url"],
+                "speaker_gender": writer_gender,
+                "dialog_action": action,
+            }
+            if ai_enabled and action in {"qualify", "recommend", "continue"}:
                 try:
                     text, meta = await generate_reply(
                         cfg,
@@ -2554,58 +2600,50 @@ async def cmd_followup_async(
                         speaker_session=writer,
                         speaker_gender=writer_gender,
                     )
+                    meta["dialog_action"] = action
                 except Exception as e:
                     logger.exception("AI reply failed lead=%s: %s", lead_id[:12], e)
                     results["ai_error"] = results.get("ai_error", 0) + 1
-                    if inbound_count >= int(dcfg.get("min_inbound_before_bot_link") or 2):
-                        text = fallback_soft_pitch(
-                            cfg, lead, speaker_gender=writer_gender
-                        )
-                        meta = {
-                            "contains_bot_link": True,
-                            "contains_offer_link": True,
-                            "offer_track": offer["track"],
-                            "fallback": True,
-                            "speaker_gender": writer_gender,
-                        }
-                    else:
-                        text = (
-                            f"{gender_tokens['Understood']} вас. Подскажите ещё одну "
-                            "деталь по запросу — сориентирую точнее."
-                        )
-                        meta = {
-                            "contains_bot_link": False,
-                            "contains_offer_link": False,
-                            "offer_track": offer["track"],
-                            "fallback": True,
-                            "speaker_gender": writer_gender,
-                        }
-            else:
-                if offer["track"] == "jayshambo":
-                    text = fallback_soft_pitch(
-                        cfg, lead, speaker_gender=writer_gender
-                    )
-                    meta = {
-                        "contains_bot_link": True,
-                        "contains_offer_link": True,
-                        "offer_track": "jayshambo",
-                        "template": True,
-                        "speaker_gender": writer_gender,
-                    }
-                else:
-                    _, text = render_dm(
+                    text = ""
+            if not text:
+                text = scripted_dialog_reply(
+                    cfg,
+                    lead=lead,
+                    history=history,
+                    offer=offer,
+                    action=action,
+                    speaker_gender=writer_gender,
+                )
+                meta["fallback"] = True
+            has_link = text_contains_offer_link(text, offer, cfg)
+            if action != "recommend" and has_link:
+                text = scripted_dialog_reply(
+                    cfg,
+                    lead=lead,
+                    history=history,
+                    offer=offer,
+                    action=action,
+                    speaker_gender=writer_gender,
+                )
+                has_link = False
+                meta["fallback"] = True
+            if action == "recommend" and not has_link:
+                text = (
+                    text.rstrip()
+                    + "\n\n"
+                    + scripted_dialog_reply(
                         cfg,
-                        lead,
-                        stage="followup_after_reply",
+                        lead=lead,
+                        history=history,
+                        offer=offer,
+                        action="recommend",
                         speaker_gender=writer_gender,
                     )
-                    meta = {
-                        "contains_bot_link": True,
-                        "contains_offer_link": True,
-                        "offer_track": "leadhunter",
-                        "template": True,
-                        "speaker_gender": writer_gender,
-                    }
+                )
+                has_link = True
+            meta["contains_bot_link"] = has_link
+            meta["contains_offer_link"] = has_link
+            meta["offer_url"] = offer["url"]
 
             await asyncio.sleep(random.uniform(2.5, 7.2))
             await client.send_message(entity, text)
@@ -2619,7 +2657,11 @@ async def cmd_followup_async(
             if not row.get("followup_sent_at"):
                 row["followup_sent_at"] = _now().isoformat()
 
-            if meta.get("contains_offer_link") or meta.get("contains_bot_link"):
+            if action == "close":
+                row["stage"] = "closed"
+                row["closed_reason"] = "not_qualified"
+                results["closed"] = results.get("closed", 0) + 1
+            elif meta.get("contains_offer_link") or meta.get("contains_bot_link"):
                 row["offer_link_sent"] = True
                 row["bot_link_sent"] = True
                 row["bot_link_sent_at"] = _now().isoformat()

@@ -211,10 +211,13 @@ def _leadhunter_rules(gender: SpeakerGender) -> str:
    честно скажи, что {self_form} это не сдаёшь/не продаёшь; {saw_form} запрос в чате.
    Не извиняйся длинно и НЕ меняй тему на другой пункт их поста вдруг.
    Один короткий вопрос по их реальному запросу. Lead Hunter пока НЕ питчи.
-5. Прогрев к офферу быстро:
-   - если в подсказке этапа сказано вставить ссылку — ОБЯЗАТЕЛЬНО вставь {{offer_url}};
-   - 1-й их ответ «да/актуально/нужно» + уточнение по теме → мягко предложи Lead Hunter и ссылку;
-   - не тяни диалог без ссылки дольше 1–2 наших ответов, если они уже ответили по делу.
+5. После их ответа сначала квалификация, сервис только потом:
+   - первый их ответ: коротко откликнись на их запрос и задай один вопрос.
+     Для Lead Hunter: это разовый вопрос или такие заявки из чатов нужны регулярно;
+     они сами оказывают услугу / ищут клиентов или ищут для себя.
+   - ссылку на Lead Hunter в первом ответе не ставь;
+   - рекомендуй сервис и ссылку только когда ясно, что заявки из чатов нужны регулярно
+     или человек сам ищет клиентов. Если запрос разовый и уже закрыт — не питчи.
 6. Ссылку — не чаще одного раза, пока сам не попросит.
 7. Не выдумывай тарифы, наличие авто/жилья и гарантии.
 8. Отказ/стоп — коротко извинись и стоп.
@@ -224,19 +227,22 @@ def _leadhunter_rules(gender: SpeakerGender) -> str:
 
 def _jayshambo_rules() -> str:
     return """Правила диалога:
-1. 1–3 предложения по-русски. Сначала по делу: даты, формат, Бали/Индия/Кайлас.
-2. НИКОГДА не здоровайся повторно (никаких «Привет», «Здравствуй», «Hi», «Hello»),
+1. 1–3 предложения по-русски. Сначала по делу: даты, формат, Бали.
+2. Главный оффер сейчас: женский ретрит «Путь к себе» на Бали (только для женщин),
+   даты 5–15 февраля 2027 (на сайте также 5–15 января — только если сами спросили).
+3. Рамка: знакомые/подруги едут и можно составить компанию. Не дави продажей.
+4. НИКОГДА не здоровайся повторно (никаких «Привет», «Здравствуй», «Hi», «Hello»),
    если в истории уже было наше первое сообщение. Сразу по делу.
-3. Первое наше сообщение было коротким (контекст + вопрос). Дальше раскрывай диалог
+5. Первое наше сообщение было коротким (контекст + вопрос). Дальше раскрывай диалог
    от их ответа: уточни деталь по поездке/ретриту. Не лей шаблон.
-4. Прогрев к офферу быстро:
-   - если в подсказке этапа сказано вставить ссылку — ОБЯЗАТЕЛЬНО вставь {offer_url};
-   - после 1–2 их ответов по датам/формату — мягко дай ссылку на программу Jay Shambo;
-   - не тяни болтовню без ссылки, если запрос уже ясен.
-5. Не смешивай с Lead Hunter / ботом заявок — этому человеку нужен тур/ретрит.
-6. Не обещай «2 места» и выдуманные скидки. По Кайласу: пермиты нестабильны, группа в лист ожидания.
-7. Отказ/стоп — коротко извинись и стоп.
-8. Ответ = только текст одного сообщения.
+6. Квалификация перед ссылкой: интерес к женскому формату, февралю, компании.
+   Первый их ответ — уточни даты и формат, ссылку ещё не ставь.
+   Если интерес подтверждён — дай ссылку на программу {offer_url}.
+7. Не рекомендуй программу, пока не ясно, что человеку подходит этот формат.
+8. Не смешивай с Lead Hunter / ботом заявок — этому человеку нужен тур/ретрит.
+9. Не обещай «2 места» и выдуманные скидки. Кайлас сейчас не пушим, если сами не спросили.
+10. Отказ/стоп — коротко извинись и стоп.
+11. Ответ = только текст одного сообщения.
 """
 
 
@@ -375,6 +381,132 @@ def looks_interested(text: str) -> bool:
     return bool(INTEREST_RE.search(text or ""))
 
 
+CLOSED_REPLY_RE = re.compile(
+    r"(уже\s+нашл|нашла\s+сама|нашёл\s+сам|нашел\s+сам|"
+    r"уже\s+не\s+нуж|не\s+актуальн|вопрос\s+закрыт|"
+    r"разобрались|уже\s+снял|уже\s+купил)",
+    re.IGNORECASE,
+)
+
+QUALIFIED_REPLY_RE = re.compile(
+    r"(регулярн|постоянн|каждый\s+день|часто\s+смотр|"
+    r"клиент|заявк|лид|заказ|"
+    r"ищу\s+клиент|набираю|сдаю|сдаём|сдаем|"
+    r"риелтор|агент|мои\s+услуг|оказываю|"
+    r"из\s+чатов|монитор|по\s+нише)",
+    re.IGNORECASE,
+)
+
+ONE_OFF_REPLY_RE = re.compile(
+    r"(разов|один\s+раз|для\s+себя|лично\s+мне|только\s+сейчас|"
+    r"не\s+ищу\s+клиент|я\s+не\s+сдаю)",
+    re.IGNORECASE,
+)
+
+
+def is_closed_reply(text: str) -> bool:
+    """They already solved the request or said it is no longer open."""
+    return bool(CLOSED_REPLY_RE.search(text or ""))
+
+
+def looks_qualified_for_service(text: str) -> bool:
+    """Reply shows a recurring need for chat requests or client search."""
+    raw = text or ""
+    if ONE_OFF_REPLY_RE.search(raw):
+        return False
+    return bool(QUALIFIED_REPLY_RE.search(raw))
+
+
+def _user_texts(history: List[Dict[str, str]]) -> List[str]:
+    return [
+        str(msg.get("content") or "")
+        for msg in history
+        if msg.get("role") == "user" and str(msg.get("content") or "").strip()
+    ]
+
+
+def dialog_next_action(
+    *,
+    lead: Dict[str, Any],
+    history: List[Dict[str, str]],
+    offer: Dict[str, str],
+    offer_link_sent: bool,
+) -> str:
+    """qualify | recommend | close | continue. Link only after qualification."""
+    users = _user_texts(history)
+    latest = users[-1] if users else ""
+    if is_opt_out(latest) or is_closed_reply(latest):
+        return "close"
+    if offer_link_sent:
+        return "continue"
+    qualified = any(looks_qualified_for_service(text) for text in users)
+    if offer.get("track") == "jayshambo":
+        # Tourism: first reply clarifies the trip, the next one can recommend.
+        if len(users) >= 2 and looks_interested(latest):
+            return "recommend"
+        return "qualify"
+    if qualified:
+        return "recommend"
+    if len(users) >= 2 and ONE_OFF_REPLY_RE.search(latest):
+        return "close"
+    # Second answer is enough to recommend, unless they said the ask was one-off.
+    if len(users) >= 2:
+        return "recommend"
+    return "qualify"
+
+
+def scripted_dialog_reply(
+    cfg: Dict[str, Any],
+    *,
+    lead: Dict[str, Any],
+    history: List[Dict[str, str]],
+    offer: Dict[str, str],
+    action: str,
+    speaker_gender: SpeakerGender = "male",
+) -> str:
+    """Deterministic reply when the model is off or breaks the stage rule."""
+    tokens = gender_copy_tokens(speaker_gender)
+    topic = re.sub(r"\s+", " ", str(lead.get("message_text") or "")).strip()
+    topic = topic[:90].rstrip(" .,;")
+    if action == "close":
+        return (
+            f"{tokens['Understood']}, тогда не отвлекаю. "
+            "Если вопрос снова откроется - напишите."
+        )
+    if action == "recommend":
+        if offer.get("track") == "jayshambo":
+            return (
+                f"Если формат подходит, вот программа под такой запрос: {offer['url']}\n"
+                "Могу подсказать, на что смотреть в описании."
+            )
+        return (
+            "Если такие заявки из чатов нужны регулярно, их можно ловить через "
+            f"Lead Hunter: {offer['url']}\n"
+            "Могу коротко сказать, с чего начать."
+        )
+    if action == "continue":
+        return (
+            f"{tokens['Understood']}. Если по сервису что-то неясно - напишите, "
+            "подскажу точечно."
+        )
+    if offer.get("track") == "jayshambo":
+        return (
+            f"{tokens['Understood']}, по запросу «{topic}». "
+            "На какие даты смотрите и едете одна или компанией?"
+            if topic
+            else f"{tokens['Understood']}. На какие даты смотрите и едете одна или компанией?"
+        )
+    if str(lead.get("message_type") or "").upper() == "ПРЕДЛОЖЕНИЕ":
+        return (
+            f"{tokens['Understood']}. А заявки из чатов вам сейчас нужны регулярно, "
+            "или это разовое объявление?"
+        )
+    return (
+        f"{tokens['Understood']}. А такие запросы из чатов вам нужны регулярно, "
+        "или это разовый вопрос?"
+    )
+
+
 def expects_product_fulfillment(text: str) -> bool:
     """They think we rent/sell the thing from their post (price, photos, stock)."""
     t = (text or "").lower()
@@ -465,20 +597,30 @@ def pick_jayshambo_url(cfg: Dict[str, Any], lead: Dict[str, Any]) -> str:
 
     rules = [
         (
-            ("кайлас", "kailas", "тибет", "лхаса", "кора", "манасаровар"),
-            "kailas",
-        ),
-        (
-            ("инди", "холи", "варанаси", "гимала"),
-            "india",
+            (
+                "путь к себе",
+                "бали",
+                "ретрит",
+                "феврал",
+                "январ",
+                "медитац",
+                "йог",
+                "убуд",
+                "сакральн",
+            ),
+            "put_k_sebe",
         ),
         (
             ("выходн", "3 дня", "каяк"),
             "weekend",
         ),
         (
-            ("путь к себе", "бали", "ретрит", "новый год", "медитац", "йог"),
-            "put_k_sebe",
+            ("инди", "холи", "варанаси", "гимала"),
+            "india",
+        ),
+        (
+            ("кайлас", "kailas", "тибет", "лхаса", "кора", "манасаровар"),
+            "kailas",
         ),
     ]
     for keys, tour_id in rules:
@@ -602,26 +744,16 @@ def _stage_hint(
             f"Ссылка на {label} уже была. Не пихай повторно; "
             "ответь по делу, ссылку повтори только если просят."
         )
-    if allow_link_now or (
-        inbound_count >= min_inbound_before_link and looks_interested(latest_inbound)
-    ):
+    if allow_link_now:
         return (
-            f"Сейчас нужно мягко предложить {label} и ОБЯЗАТЕЛЬНО один раз вставить "
+            f"Квалификация пройдена. Коротко рекомендуй {label} и один раз вставь "
             f"ссылку {url} прямо в сообщение."
         )
-    if inbound_count >= min_inbound_before_link:
-        if offer["track"] == "jayshambo":
-            return (
-                "Можно аккуратно подвести к живым программам Jay Shambo, "
-                "но ссылку ещё не обязательно."
-            )
-        return (
-            "Можно аккуратно подвести к автоматизации заявок из чатов, "
-            "но ссылку ещё не обязательно."
-        )
     return (
-        f"Рано питчить {label} (входящих={inbound_count}, наших ответов={our_replies}). "
-        "Сначала по теме запроса, один уточняющий вопрос."
+        f"Сначала квалификация, {label} пока не питчить "
+        f"(входящих={inbound_count}, наших ответов={our_replies}). "
+        "Ответь по их сообщению и задай один вопрос: запрос разовый "
+        "или такие заявки из чатов нужны регулярно."
     )
 
 
@@ -687,21 +819,22 @@ def build_messages(
     speaker_name: str = "",
 ) -> List[Dict[str, str]]:
     dcfg = dialog_cfg(cfg)
-    min_before = int(dcfg.get("min_inbound_before_bot_link") or 2)
-    force_after = int(dcfg.get("force_bot_link_after_inbound") or 4)
     latest = ""
     for msg in reversed(history):
         if msg.get("role") == "user":
             latest = str(msg.get("content") or "")
             break
     # Если думают, что мы сдаём/продаём из их поста — не форсим ссылку.
-    # Иначе можно давать оффер уже с 1-го AI-ответа (иначе «да/актуально» зависает в dialog).
+    # Ранний линк на 1-м «да/актуально» жжёт аккаунты — только после min_before,
+    # либо force_after. allow_early_link_on_interest можно включить в конфиге.
     wants_product = expects_product_fulfillment(latest)
-    allow_link = (not offer_link_sent) and (not wants_product) and (
-        inbound_count >= force_after
-        or (inbound_count >= min_before and looks_interested(latest))
-        or (inbound_count >= 1 and our_replies >= 1 and looks_interested(latest))
+    action = dialog_next_action(
+        lead=lead,
+        history=history,
+        offer=offer,
+        offer_link_sent=offer_link_sent,
     )
+    allow_link = action == "recommend" and not wants_product
 
     topic = (lead.get("message_text") or "")[:240]
     niches = lead.get("niches") or []
@@ -718,7 +851,7 @@ def build_messages(
         f"Оффер-трек: {offer['track']} ({offer['label']}) url={offer['url']}.\n"
         f"Статус прогрева: inbound={inbound_count}, our_replies={our_replies}, "
         f"offer_link_sent={offer_link_sent}.\n"
-        f"Подсказка этапа: {_stage_hint(offer=offer, inbound_count=inbound_count, our_replies=our_replies, offer_link_sent=offer_link_sent, min_inbound_before_link=min_before, allow_link_now=allow_link, latest_inbound=latest)}"
+        f"Подсказка этапа: {_stage_hint(offer=offer, inbound_count=inbound_count, our_replies=our_replies, offer_link_sent=offer_link_sent, min_inbound_before_link=2, allow_link_now=allow_link, latest_inbound=latest)}"
     )
 
     messages: List[Dict[str, str]] = [
@@ -947,24 +1080,22 @@ async def generate_reply(
         text = text[: max_len - 1].rstrip() + "…"
 
     contains_link = text_contains_offer_link(text, offer, cfg)
-    min_before = int(dcfg.get("min_inbound_before_bot_link") or 2)
-    force_after = int(dcfg.get("force_bot_link_after_inbound") or 4)
     latest_user = ""
     for msg in reversed(history):
         if msg.get("role") == "user":
             latest_user = str(msg.get("content") or "")
             break
     wants_product = expects_product_fulfillment(latest_user)
-    should_link = (not link_sent) and (not wants_product) and (
-        inbound_count >= force_after
-        or (inbound_count >= min_before and looks_interested(latest_user))
-        or (inbound_count >= 1 and our_replies >= 1 and looks_interested(latest_user))
+    action = dialog_next_action(
+        lead=lead,
+        history=history,
+        offer=offer,
+        offer_link_sent=link_sent,
     )
+    should_link = action == "recommend" and not wants_product
 
     tokens = gender_copy_tokens(gender)
-    if contains_link and not link_sent and (
-        inbound_count < min_before or wants_product
-    ):
+    if contains_link and not link_sent and (not should_link or wants_product):
         text = strip_offer_links(text, offer, cfg)
         if not text:
             text = (
